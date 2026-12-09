@@ -98,7 +98,8 @@ class Workbench(Gtk.Window):
         self.renamed: list[Flag] = []  # flags rewritten to the new name by hand
         self.focused: Flag | None = None
         self.accepted = False
-        self._moved: int | None = None  # when a click last folded or opened a conflict, moving what it points at
+        # When and where a click last folded or opened a conflict, moving what is under the pointer.
+        self._moved: tuple[int, float, float] | None = None
         self._rows: dict[str, tuple[int, int]] = {}  # file -> (buffer line of its line 1, width of the number)
         # What tints each line of the merged pane; renaming a flag by hand adds to it.
         self._kinds = {merged.name: dict(merged.marks["merged"]) for merged in result.files}
@@ -349,8 +350,7 @@ class Workbench(Gtk.Window):
             return
         card.columns.set_visible(wanted)
         self._show_fold(card)
-        if self._by_pointer():
-            self._moved = Gtk.get_current_event_time()
+        self._moved = self._click()
         if wanted:
             # Its versions take room from the panes; keep the lines they are about in sight.
             self._scroll_to_hunk(hunk)
@@ -447,16 +447,23 @@ class Workbench(Gtk.Window):
         return GLib.SOURCE_REMOVE
 
     @staticmethod
-    def _by_pointer() -> bool:
+    def _click() -> tuple[int, float, float] | None:
+        """When and where on the screen the click being handled happened, if it is a click."""
         event = Gtk.get_current_event()
-        return event is not None and event.type == Gdk.EventType.BUTTON_RELEASE
+        if event is None or event.type != Gdk.EventType.BUTTON_RELEASE:
+            return None
+        return (event.get_time(), *event.get_root_coords()[1:])
 
     def _on_take_clicked(self, _button: Gtk.Button, hunk: Hunk, choice: str) -> None:
         # Folding or opening a conflict moves the others, and can put one of their buttons under
-        # the pointer. The second click of a double click must not decide a conflict that way.
-        if self._by_pointer() and self._moved is not None:
-            wait = self.get_settings().get_property("gtk-double-click-time")
-            if 0 <= Gtk.get_current_event_time() - self._moved <= wait:
+        # the pointer. The second click of a double click must not decide a conflict that way;
+        # a click anywhere else is meant, however soon it comes.
+        click = self._click()
+        if click is not None and self._moved is not None:
+            settings = self.get_settings()
+            soon = 0 <= click[0] - self._moved[0] <= settings.get_property("gtk-double-click-time")
+            reach = settings.get_property("gtk-double-click-distance")
+            if soon and all(abs(now - then) <= reach for now, then in zip(click[1:], self._moved[1:])):
                 return
         self.take(hunk, choice)
 

@@ -432,6 +432,24 @@ class ConflictWindow(unittest.TestCase):
         settle()
         self.assertFalse(window.is_open(card.hunk))
 
+    def point(self, widget, window=None):
+        """Where on the screen the middle of a widget is."""
+        window = window or self.window
+        self.assertTrue(widget.get_mapped())
+        left, top = window.get_window().get_origin()[1:]
+        middle = widget.get_allocated_width() // 2, widget.get_allocated_height() // 2
+        x, y = widget.translate_coordinates(window, *middle)
+        return left + x, top + y
+
+    def mouse(self, point, times=1):
+        """Click with the real pointer, as a hand on the mouse does: no handler is called from here."""
+        command = ["xdotool", "mousemove", str(point[0]), str(point[1]), "click", "--repeat", str(times)]
+        process = subprocess.Popen([*command, "--delay", "120", "1"])
+        self.addCleanup(process.wait)
+        settle(lambda: process.poll() is not None, timeout=10)
+        self.assertEqual(process.returncode, 0)
+        settle(lambda: False, timeout=0.3)
+
     def row(self, card):
         """The one row a card is headed by: plain text while undecided, the disclosure once decided."""
         self.assertNotEqual(card.title.get_mapped(), card.toggle.get_mapped())
@@ -934,18 +952,9 @@ class ConflictWindow(unittest.TestCase):
 
         window, (first, second) = window_with(lines)
         rounding, label = window.result.hunks
-        x, y = second.translate_coordinates(window, second.get_allocated_width() // 2, 0)[0], shared[len(shared) // 2]
-        left, top = window.get_window().get_origin()[1:]
+        spot = self.point(second, window)[0], window.get_window().get_origin()[2] + shared[len(shared) // 2]
 
-        def click(times):
-            command = ["xdotool", "mousemove", str(left + x), str(top + y), "click", "--repeat", str(times)]
-            process = subprocess.Popen([*command, "--delay", "120", "1"])
-            self.addCleanup(process.wait)
-            settle(lambda: process.poll() is not None, timeout=10)
-            self.assertEqual(process.returncode, 0)
-            settle(lambda: False, timeout=0.4)
-
-        click(2)
+        self.mouse(spot, times=2)
         self.assertEqual(window.picks, {label: "right"})
         self.assertEqual(window.counter.get_text(), "1 of 2 decided")
         self.assertFalse(window.accept_button.get_sensitive())
@@ -953,8 +962,84 @@ class ConflictWindow(unittest.TestCase):
         # The first conflict's button is under the pointer now, and a click meant for it takes.
         self.assertEqual(span(window, first), landed)
         settle(lambda: False, timeout=0.5)
-        click(1)
+        self.mouse(spot)
         self.assertEqual(window.picks, {label: "right", rounding: "right"})
+
+    @unittest.skipUnless(shutil.which("xdotool"), "needs xdotool to click in a real window")
+    def test_a_take_clicked_straight_after_folding_another_conflict_counts(self):
+        # However long this machine takes over a click, the next one comes "at once".
+        settings = self.window.get_settings()
+        usual = settings.get_property("gtk-double-click-time")
+        settings.set_property("gtk-double-click-time", 60000)
+        self.addCleanup(settings.set_property, "gtk-double-click-time", usual)
+
+        self.mouse(self.point(self.card.versions["candidate"].take))
+        self.assertEqual(self.window.picks, {self.rounding: "candidate"})
+        self.assertFalse(self.window.is_open(self.rounding))
+        self.mouse(self.point(self.card.toggle))
+        self.assertTrue(self.window.is_open(self.rounding))
+        # Opening it moved its own buttons, and one of them is clicked next: somewhere else, so it is meant.
+        self.mouse(self.point(self.card.versions["left"].take))
+        self.assertEqual(self.window.picks, {self.rounding: "left"})
+        self.mouse(self.point(self.card.toggle))
+        self.assertFalse(self.window.is_open(self.rounding))
+        # The same for the other conflict's button, straight after this one is folded.
+        self.mouse(self.point(self.label_card.versions["right"].take))
+        self.assertEqual(self.window.picks, {self.rounding: "left", self.label: "right"})
+        self.assertEqual(self.row(self.card), "Conflict 1 of 2, took left branch")
+        self.assertEqual(self.row(self.label_card), "Conflict 2 of 2, took right branch")
+
+    @unittest.skipUnless(shutil.which("xdotool"), "needs xdotool to click in a real window")
+    def test_the_walk_from_two_undecided_conflicts_to_an_accepted_tree_with_the_mouse_alone(self):
+        window, rounding, label = self.window, self.card, self.label_card
+        accept = self.point(window.accept_button)
+
+        # Nothing decided: Accept is off, and a click on it does nothing.
+        self.mouse(accept)
+        self.assertEqual((window.picks, window.accepted, self.out.exists()), ({}, False, False))
+        self.assertEqual(window.counter.get_text(), "0 of 2 decided")
+
+        self.mouse(self.point(rounding.versions["candidate"].take))
+        self.assertEqual(self.row(rounding), "Conflict 1 of 2, took merged candidate")
+        self.assertFalse(window.is_open(self.rounding))
+        self.mouse(self.point(rounding.toggle))
+        self.assertTrue(window.is_open(self.rounding))
+        self.mouse(self.point(rounding.versions["left"].take))
+        self.assertEqual(self.row(rounding), "Conflict 1 of 2, took left branch")
+        self.assertTrue(window.is_open(self.rounding))
+        self.mouse(self.point(rounding.toggle))
+        self.assertFalse(window.is_open(self.rounding))
+        self.assertEqual(window.picks, {self.rounding: "left"})
+
+        # One folded, one open: still one of two.
+        self.mouse(accept)
+        self.assertEqual((window.accepted, self.out.exists()), (False, False))
+        self.assertEqual(window.counter.get_text(), "1 of 2 decided")
+
+        # The other conflict's Take leaves this pick, and its row, as they were.
+        self.mouse(self.point(label.versions["right"].take))
+        self.assertEqual(window.picks, {self.rounding: "left", self.label: "right"})
+        self.assertEqual(self.row(rounding), "Conflict 1 of 2, took left branch")
+        self.assertEqual(self.row(label), "Conflict 2 of 2, took right branch")
+        self.assertEqual(window.counter.get_text(), "2 of 2 decided")
+
+        # Folded as it is, the rounding opens to all three versions, with what was passed up
+        # there to reread, and reading it changes no pick.
+        self.mouse(self.point(rounding.toggle))
+        self.assert_every_version_is_readable(rounding)
+        self.assertEqual([self.shown(choice, rounding) for choice in CHOSEN], [CHOSEN[choice][0] for choice in CHOSEN])
+        self.assertEqual(self.taken(rounding), ["left"])
+        self.assertEqual(window.picks, {self.rounding: "left", self.label: "right"})
+        self.mouse(self.point(rounding.toggle))
+        self.assertEqual(window.picks, {self.rounding: "left", self.label: "right"})
+
+        self.mouse(accept)
+        self.assertTrue(window.accepted)
+        self.assertEqual((self.out / "pricing.py").read_text(), pricing("left", "right"))
+        before, after = (CONFLICT_SET / "receipt.py").read_text(), (self.out / "receipt.py").read_text()
+        self.assertEqual(changed_lines(before, after), CARRIED)
+        self.assertEqual(run_receipt(self.out), (0, PRINTS["left"], ""))
+        self.assertEqual(run_label(self.out), (0, LABELS["right"], ""))
 
     def test_merged_pane_follows_a_change_of_mind(self):
         self.take(self.label_card, "left")
