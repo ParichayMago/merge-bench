@@ -107,22 +107,152 @@ class WorkbenchWindow(unittest.TestCase):
         self.assertFalse(hasattr(self.window, "flag_list"))
         self.assertNotIn("to check", self.window.status.get_text())
 
-    def test_unclear_occurrences_are_listed_and_left_as_written(self):
-        base = "def total(prices):\n    return sum(prices)\n"
-        caller = "from pricing import total\ntotal = cached(total)\nx = total([])\n"
-        sources = [Source("pricing.py", base, base.replace("total", "subtotal"), base), Source("receipt.py", caller, caller, caller)]
-        window = self.open(merge(sources))
-        listed = window.flag_list.get_text().splitlines()
-        self.assertEqual(len(listed), 3)
-        self.assertTrue(listed[0].endswith("receipt.py line 1: total is bound to more than the renamed function here"))
-        self.assertIn("3 places left as written for you to check", window.status.get_text())
-        self.assertEqual(self.code("merged", window)[-3:], caller.splitlines())
-
     def test_conflicts_cannot_be_accepted(self):
         window = self.open(conflicting())
         self.assertFalse(window.accept_button.get_sensitive())
         self.assertIn("1 conflict", window.status.get_text())
         self.assertIn("<<<<<<< left", self.code("merged", window))
+
+
+
+FILLER = "".join(f"def helper_{number}():\n    return {number}\n\n\n" for number in range(12))
+CALLER = (
+    "from pricing import total\n"
+    "import pricing\n\n\n"
+    + FILLER
+    + "total = cached(total)\n\n\n"
+    + "def due(prices):\n"
+    + '    return pricing.total(prices) + total(prices) + getattr(pricing, "total")(prices)\n'
+)
+
+
+def tagged(buffer, name):
+    """(buffer line, text) of every stretch carrying a tag."""
+    tag = buffer.get_tag_table().lookup(name)
+    found = []
+    position = buffer.get_start_iter()
+    while True:
+        if not position.starts_tag(tag) and not position.forward_to_tag_toggle(tag):
+            return found
+        if not position.starts_tag(tag):
+            continue
+        start = position.copy()
+        position.forward_to_tag_toggle(tag)
+        found.append((start.get_line(), buffer.get_text(start, position, False)))
+
+
+@unittest.skipUnless(HAVE_DISPLAY, "needs a display; run under xvfb-run")
+class FlaggedMerge(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name, "accepted")
+        base = "def total(prices):\n    return sum(prices)\n"
+        sources = [
+            Source("pricing.py", base, base.replace("total", "subtotal"), base),
+            Source("receipt.py", CALLER, CALLER, CALLER),
+        ]
+        self.window = Workbench(merge(sources), self.out)
+        self.addCleanup(self.window.destroy)
+        self.window.show_all()
+        self.window.resize(1300, 420)
+        settle(lambda: self.window.get_allocated_height() <= 420)
+        self.buffer = self.window.views["merged"].get_buffer()
+        self.rows = self.window.flag_list.get_children()
+
+    def merged_line(self, flag):
+        """The line of the merged result a flag is on, as the pane shows it."""
+        first, gutter = self.window._rows[flag.name]
+        start = self.buffer.get_iter_at_line(first + flag.line - 1)
+        end = start.copy()
+        end.forward_to_line_end()
+        return start.get_line(), self.buffer.get_text(start, end, False)[gutter:]
+
+    def test_flags_are_listed_and_accept_is_off(self):
+        listed = [row.text.get_text() for row in self.rows]
+        self.assertEqual(len(listed), 4)
+        self.assertTrue(listed[0].endswith("receipt.py line 1: total is bound to more than the renamed function here"))
+        self.assertTrue(listed[-1].endswith('receipt.py line 57: "total" is looked up on pricing by name'))
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.assertIn("4 flagged places to check before you can accept", self.window.status.get_text())
+        self.assertEqual(len(tagged(self.buffer, "check")), 3)
+
+    def test_accept_cannot_be_forced_while_flags_remain(self):
+        self.window.accept_button.clicked()
+        self.window._on_accept(self.window.accept_button)
+        settle()
+        self.assertFalse(self.out.exists())
+        self.assertIn("not yet checked", self.window.status.get_text())
+
+    def test_clicking_an_entry_scrolls_to_and_highlights_the_occurrence(self):
+        adjustments = {side: scroller.get_vadjustment() for side, scroller in self.window.scrollers.items()}
+        self.assertEqual([adjustment.get_value() for adjustment in adjustments.values()], [0, 0, 0])
+        self.assertEqual(tagged(self.buffer, "focus"), [])
+
+        row = self.rows[2]
+        self.assertEqual((row.flag.line, row.flag.reason), (57, "total is bound to more than the renamed function here"))
+        row.activate()
+        view = self.window.views["merged"]
+
+        def in_view():
+            visible = view.get_visible_rect()
+            top, height = view.get_line_yrange(self.window._flag_range(row.flag)[0])
+            return visible.y <= top and top + height <= visible.y + visible.height
+
+        settle(in_view)
+
+        line, text = self.merged_line(row.flag)
+        self.assertEqual(text, '    return pricing.subtotal(prices) + total(prices) + getattr(pricing, "total")(prices)')
+        self.assertEqual(tagged(self.buffer, "focus"), [(line, "total")])
+        start, _ = self.window._flag_range(row.flag)
+        self.assertEqual(text[: start.get_line_offset() - self.window._rows["receipt.py"][1]], "    return pricing.subtotal(prices) + ")
+
+        self.assertTrue(in_view())
+        self.assertGreater(adjustments["merged"].get_value(), 0)
+        self.assertEqual(adjustments["left"].get_value(), 0)
+        self.assertEqual(adjustments["right"].get_value(), 0)
+
+        self.rows[3].activate()
+        settle()
+        self.assertEqual(tagged(self.buffer, "focus"), [(line, '"total"')])
+
+    def test_clearing_every_entry_brings_accept_back(self):
+        self.rows[2].activate()
+        settle()
+        line, _ = self.merged_line(self.rows[2].flag)
+
+        # Two flags share the last line: it stays tinted until both are cleared.
+        self.rows[2].keep.clicked()
+        settle()
+        self.assertEqual(tagged(self.buffer, "focus"), [])
+        self.assertEqual(len(self.window.flag_list.get_children()), 3)
+        self.assertIn(line, [found for found, _ in tagged(self.buffer, "check")])
+        self.assertFalse(self.window.accept_button.get_sensitive())
+
+        self.rows[3].keep.clicked()
+        settle()
+        self.assertNotIn(line, [found for found, _ in tagged(self.buffer, "check")])
+        self.assertTrue(self.window.flag_panel.get_visible())
+        self.assertFalse(self.window.accept_button.get_sensitive())
+
+        self.rows[0].keep.clicked()
+        settle()
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.assertIn("1 flagged place to check before you can accept", self.window.status.get_text())
+        self.assertFalse(self.out.exists())
+        self.rows[1].keep.clicked()
+        settle()
+        self.assertEqual(self.window.flag_list.get_children(), [])
+        self.assertFalse(self.window.flag_panel.get_visible())
+        self.assertEqual(tagged(self.buffer, "check"), [])
+        self.assertIn("4 flagged places kept as written", self.window.status.get_text())
+        self.assertTrue(self.window.accept_button.get_sensitive())
+
+        self.window.accept_button.clicked()
+        settle()
+        written = (self.out / "receipt.py").read_text()
+        self.assertEqual(written, CALLER.replace("pricing.total(prices)", "pricing.subtotal(prices)"))
+        self.assertFalse(self.window.accept_button.get_sensitive())
 
 
 if __name__ == "__main__":

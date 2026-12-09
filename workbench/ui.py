@@ -11,10 +11,10 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .merge import Merge, MergeError, accept  # noqa: E402
+from .merge import Flag, Merge, MergeError, accept  # noqa: E402
 
 MARGIN = 10
-FLAGS_SHOWN = 6
+FOCUS = "focus"
 NUMBER = "number"
 PANES = (("left", "Left branch"), ("right", "Right branch"), ("merged", "Merged result"))
 
@@ -62,6 +62,11 @@ class Workbench(Gtk.Window):
         self.out_dir = Path(out_dir)
         self.views: dict[str, Gtk.TextView] = {}
         self.scrollers: dict[str, Gtk.ScrolledWindow] = {}
+        self.pending = list(result.flags)  # flags nobody has cleared yet
+        self.reviewed: list[Flag] = []  # flags read and kept as written
+        self.focused: Flag | None = None
+        self.accepted = False
+        self._rows: dict[str, tuple[int, int]] = {}  # file -> (buffer line of its line 1, width of the number)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)
@@ -73,8 +78,8 @@ class Workbench(Gtk.Window):
         root.pack_start(Gtk.Separator(), False, False, 0)
         if result.flags:
             root.pack_start(self._flags(), False, False, 0)
-            root.pack_start(Gtk.Separator(), False, False, 0)
         root.pack_start(self._footer(), False, False, 0)
+        self._refresh()
         self._size_to_monitor()
 
         self.connect("key-press-event", self._on_key)
@@ -90,6 +95,8 @@ class Workbench(Gtk.Window):
         gutter = 2 * MARGIN + 24
         width = max(900, len(PANES) * (int(longest * self._char_width) + gutter))
         height = max(620, int(rows * self._line_height) + 160)
+        if self.pending:
+            height += 40 + 43 * min(len(self.pending), 4)
         display = Gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0) if display else None
         if monitor:
@@ -136,6 +143,7 @@ class Workbench(Gtk.Window):
         buffer.create_tag(NUMBER, foreground_rgba=_rgba("#888888", 1.0))
         for kind, (colour, _) in KINDS.items():
             buffer.create_tag(kind, paragraph_background_rgba=_rgba(colour, 0.25))
+        buffer.create_tag(FOCUS, background_rgba=_rgba(KINDS["check"][0], 0.85), weight=Pango.Weight.BOLD)
 
         end = buffer.get_end_iter
         for number, merged in enumerate(self.result.files):
@@ -148,12 +156,18 @@ class Workbench(Gtk.Window):
             marks = merged.marks[side]
             lines = text.splitlines()
             digits = len(str(len(lines)))
+            flagged = set()
+            if side == "merged":
+                self._rows[src.name] = (buffer.get_line_count() - 1, digits + 2)
+                flagged = {flag.line - 1 for flag in self.pending if flag.name == src.name}
             for index, line in enumerate(lines):
                 # Numbering the source lines keeps a wrapped line from reading as two.
                 number = f"{index + 1:>{digits}}  "
                 tags = [self._hang(buffer, len(number), line)]
                 if index in marks:
                     tags.append(marks[index])
+                if index in flagged:
+                    tags.append("check")
                 buffer.insert_with_tags_by_name(end(), number, NUMBER, *tags)
                 buffer.insert_with_tags_by_name(end(), line + "\n", *tags)
 
@@ -182,36 +196,120 @@ class Workbench(Gtk.Window):
         return "  " + " · ".join(parts) if parts else ""
 
     def _flags(self) -> Gtk.Widget:
-        """What the rename did not dare rewrite, one line each."""
-        flags = self.result.flags
-        colour = KINDS["check"][0]
-        lines = [
-            f'<span foreground="{colour}">■</span> {GLib.markup_escape_text(flag.name)} line {flag.line}: '
-            f"{GLib.markup_escape_text(flag.reason)}"
-            for flag in flags[:FLAGS_SHOWN]
-        ]
-        if len(flags) > FLAGS_SHOWN:
-            lines.append(f"and {len(flags) - FLAGS_SHOWN} more")
-        self.flag_list = Gtk.Label(xalign=0)
-        self.flag_list.set_markup("\n".join(lines))
-        self.flag_list.set_line_wrap(True)
-        self.flag_list.set_selectable(True)
-        self.flag_list.set_margin_start(8)
-        self.flag_list.set_margin_end(8)
-        self.flag_list.set_margin_top(6)
-        self.flag_list.set_margin_bottom(6)
-        return self.flag_list
+        """The occurrences the rename left alone, each to be looked at and cleared."""
+        heading = Gtk.Label(xalign=0)
+        heading.set_markup(
+            "<b>Left as written</b>  These might not be the renamed function. "
+            "Click one to see it in the merged result, then clear it to keep that line as it is."
+        )
+        heading.set_ellipsize(Pango.EllipsizeMode.END)
+        heading.set_margin_start(10)
+        heading.set_margin_top(8)
+        heading.set_margin_bottom(4)
+
+        self.flag_list = Gtk.ListBox()
+        self.flag_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.flag_list.connect("row-activated", lambda _list, row: self.show_flag(row.flag))
+        for flag in self.pending:
+            self.flag_list.add(self._flag_row(flag))
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_propagate_natural_height(True)
+        scroller.set_max_content_height(172)
+        scroller.add(self.flag_list)
+
+        self.flag_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.flag_panel.pack_start(heading, False, False, 0)
+        self.flag_panel.pack_start(scroller, False, False, 0)
+        self.flag_panel.pack_start(Gtk.Separator(), False, False, 0)
+        return self.flag_panel
+
+    def _flag_row(self, flag: Flag) -> Gtk.ListBoxRow:
+        text = Gtk.Label(xalign=0)
+        text.set_markup(
+            f'<span foreground="{KINDS["check"][0]}">■</span> '
+            f"{GLib.markup_escape_text(flag.name)} line {flag.line}: {GLib.markup_escape_text(flag.reason)}"
+        )
+        text.set_ellipsize(Pango.EllipsizeMode.END)
+        text.set_tooltip_text(flag.reason)
+
+        row = Gtk.ListBoxRow()
+        row.flag = flag
+        row.text = text
+        row.keep = Gtk.Button(label="Keep as written")
+        row.keep.set_tooltip_text("You have read this line and it stays as it is")
+        row.keep.connect("clicked", lambda _button: self.keep_flag(row))
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_start(10)
+        box.set_margin_end(8)
+        box.set_margin_top(2)
+        box.set_margin_bottom(2)
+        box.pack_start(text, True, True, 0)
+        box.pack_end(row.keep, False, False, 0)
+        row.add(box)
+        return row
+
+    def _flag_range(self, flag: Flag) -> tuple[Gtk.TextIter, Gtk.TextIter]:
+        buffer = self.views["merged"].get_buffer()
+        first, gutter = self._rows[flag.name]
+        line = first + flag.line - 1
+        return (
+            buffer.get_iter_at_line_offset(line, gutter + flag.start),
+            buffer.get_iter_at_line_offset(line, gutter + flag.end),
+        )
+
+    def _clear_focus(self) -> None:
+        buffer = self.views["merged"].get_buffer()
+        buffer.remove_tag_by_name(FOCUS, buffer.get_start_iter(), buffer.get_end_iter())
+        self.focused = None
+
+    def show_flag(self, flag: Flag) -> None:
+        """Scroll the merged pane to a flagged occurrence and highlight it."""
+        view = self.views["merged"]
+        buffer = view.get_buffer()
+        self._clear_focus()
+        start, end = self._flag_range(flag)
+        buffer.apply_tag_by_name(FOCUS, start, end)
+        mark = buffer.get_mark(FOCUS)
+        if mark is None:
+            mark = buffer.create_mark(FOCUS, start, True)
+        else:
+            buffer.move_mark(mark, start)
+        view.scroll_to_mark(mark, 0.0, True, 0.0, 0.4)
+        self.focused = flag
+
+    def keep_flag(self, row: Gtk.ListBoxRow) -> None:
+        """Record that a flagged occurrence was read and stays as written."""
+        flag = row.flag
+        self.pending.remove(flag)
+        self.reviewed.append(flag)
+        if self.focused == flag:
+            self._clear_focus()
+        if not any((other.name, other.line) == (flag.name, flag.line) for other in self.pending):
+            buffer = self.views["merged"].get_buffer()
+            start = buffer.get_iter_at_line(self._rows[flag.name][0] + flag.line - 1)
+            end = start.copy()
+            end.forward_line()
+            buffer.remove_tag_by_name("check", start, end)
+        self.flag_list.remove(row)
+        if not self.pending:
+            self.flag_panel.set_no_show_all(True)
+            self.flag_panel.hide()
+        self._refresh()
 
     def _footer(self) -> Gtk.Widget:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         bar.set_border_width(8)
 
-        self.status = Gtk.Label(label=self._summary(), xalign=0)
+        self.status = Gtk.Label(xalign=0)
         self.status.set_ellipsize(Pango.EllipsizeMode.END)
-        self.status.set_tooltip_text(self.status.get_text())
         bar.pack_start(self.status, True, True, 0)
 
         used = {kind for merged in self.result.files for marks in merged.marks.values() for kind in marks.values()}
+        if self.result.flags:
+            used.add("check")
         for kind, (colour, text) in KINDS.items():
             if kind in used:
                 legend = Gtk.Label()
@@ -221,7 +319,6 @@ class Workbench(Gtk.Window):
         self.accept_button = Gtk.Button.new_with_mnemonic("_Accept merge")
         self.accept_button.set_name("accept")
         self.accept_button.get_style_context().add_class("suggested-action")
-        self.accept_button.set_sensitive(self.result.clean)
         self.accept_button.connect("clicked", self._on_accept)
         bar.pack_end(self.accept_button, False, False, 0)
         return bar
@@ -230,27 +327,37 @@ class Workbench(Gtk.Window):
         result = self.result
         if not result.clean:
             return f"{result.conflicts} conflict(s) to resolve before this merge can be accepted."
-        parts = ["Both sides merge cleanly."]
+        parts = []
+        if self.pending:
+            count = len(self.pending)
+            parts.append(f"{count} flagged place{'s' if count != 1 else ''} to check before you can accept.")
+        parts.append("Both sides merge cleanly.")
         for rename in result.renames:
             carried = [c for c in result.carried if c.rename == rename]
             if carried:
                 where = _join([f"{c.name} ({c.places} place{'s' if c.places != 1 else ''})" for c in carried])
                 parts.append(f"Rename {rename.old} → {rename.new} carried into {where}.")
-        if result.flags:
-            count = len(result.flags)
-            parts.append(f"{count} place{'s' if count != 1 else ''} left as written for you to check.")
+        if self.reviewed and not self.pending:
+            count = len(self.reviewed)
+            parts.append(f"{count} flagged place{'s' if count != 1 else ''} kept as written.")
         return " ".join(parts)
 
     def _set_status(self, text: str) -> None:
         self.status.set_text(text)
         self.status.set_tooltip_text(text)
 
+    def _refresh(self) -> None:
+        self.accept_button.set_sensitive(self.result.clean and not self.pending and not self.accepted)
+        if not self.accepted:
+            self._set_status(self._summary())
+
     def _on_accept(self, _button: Gtk.Button) -> None:
         try:
-            written = accept(self.result, self.out_dir)
+            written = accept(self.result, self.out_dir, self.reviewed)
         except (MergeError, OSError) as error:
             self._set_status(f"Could not accept the merge: {error}")
             return
+        self.accepted = True
         self.accept_button.set_sensitive(False)
         self.accept_button.set_label("Accepted")
         self._set_status("Accepted. Wrote " + _join([os.path.relpath(path) for path in written]) + ".")

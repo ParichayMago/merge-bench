@@ -39,7 +39,8 @@ class Carry:
     text: str
     lines: set[int] = field(default_factory=set)  # indices of the lines rewritten
     places: int = 0
-    flags: list[tuple[int, str]] = field(default_factory=list)  # (line number, reason)
+    # (line number, first column, column after the last, reason) of each occurrence left alone
+    flags: list[tuple[int, int, int, str]] = field(default_factory=list)
 
 
 def _functions(text: str) -> dict[str, ast.AST] | None:
@@ -159,7 +160,7 @@ class _References(ast.NodeVisitor):
         self.imports: list[tuple[_Scope, ast.alias]] = []
         self.lookups: list[tuple[_Scope, ast.AST, ast.Constant]] = []
         self.spans: set[tuple[int, int, int]] = set()  # (line number, start byte, end byte)
-        self.flags: set[tuple[int, str]] = set()
+        self.flags: set[tuple[int, int, int | None, str]] = set()  # (line number, start byte, end byte, reason)
         self.visit(tree)
         self._resolve()
 
@@ -309,19 +310,24 @@ class _References(ast.NodeVisitor):
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value == f"{self.target}.{self.old}":
-            self.flags.add((node.lineno, f'"{node.value}" names the function in a string'))
+            self._flag(node, f'"{node.value}" names the function in a string')
 
     def _exports(self, node: ast.AST) -> None:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         if self.defining and any(isinstance(target, ast.Name) and target.id == "__all__" for target in targets):
             for item in ast.walk(node.value):
                 if isinstance(item, ast.Constant) and item.value == self.old:
-                    self.flags.add((item.lineno, f'"{self.old}" is listed in __all__'))
+                    self._flag(item, f'"{self.old}" is listed in __all__')
         self.generic_visit(node)
 
     visit_Assign = visit_AugAssign = _exports
 
     # Verdicts
+
+    def _flag(self, node: ast.AST, reason: str) -> None:
+        # A node that runs past its first line is marked to the end of that line.
+        end = node.end_col_offset if node.end_lineno == node.lineno else None
+        self.flags.add((node.lineno, node.col_offset, end, reason))
 
     def _resolve(self) -> None:
         old = self.old
@@ -331,7 +337,7 @@ class _References(ast.NodeVisitor):
             if _verdict(scope.bindings[old]) == "rename":
                 self.spans.add((alias.lineno, alias.col_offset, alias.col_offset + self.size))
             else:
-                self.flags.add((alias.lineno, mixed))
+                self.flags.add((alias.lineno, alias.col_offset, alias.col_offset + self.size, mixed))
         for scope, node in self.names:
             found = scope.lookup(old)
             if found is None:
@@ -341,20 +347,21 @@ class _References(ast.NodeVisitor):
                 # A class body reads its own binding once it exists and the outer one before.
                 outer = found.parent.lookup(old)
                 if verdict != "leave" or (outer and _verdict(outer.bindings[old]) != "leave"):
-                    self.flags.add((node.lineno, f"{old} is read in a class body that also binds it"))
+                    self._flag(node, f"{old} is read in a class body that also binds it")
             elif verdict == "rename":
                 self.spans.add((node.lineno, node.col_offset, node.end_col_offset))
             elif verdict != "leave":
-                self.flags.add((node.lineno, mixed if verdict == "mixed" else star))
+                self._flag(node, mixed if verdict == "mixed" else star)
         for scope, node in self.attributes:
             verdict = self._is_target(scope, node.value)
             if verdict == "rename":
                 self.spans.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset))
             elif verdict == "mixed":
-                self.flags.add((node.end_lineno, f"{_dotted(node.value)} is not always the {self.target} module here"))
+                reason = f"{_dotted(node.value)} is not always the {self.target} module here"
+                self.flags.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset, reason))
         for scope, base, name in self.lookups:
             if self._is_target(scope, base) != "leave":
-                self.flags.add((name.lineno, f'"{old}" is looked up on {self.target} by name'))
+                self._flag(name, f'"{old}" is looked up on {self.target} by name')
 
     def _is_target(self, scope: _Scope, node: ast.AST) -> str:
         """Whether an expression is the defining module: "rename" for yes, "mixed", or "leave"."""
@@ -381,14 +388,25 @@ def carry_rename(rename: Rename, name: str, text: str) -> Carry:
     references = _References(tree, rename, defining=name == rename.module)
     lines = text.splitlines(keepends=True)
     old, new = rename.old.encode("utf-8"), rename.new.encode("utf-8")
-    carry = Carry(text, flags=sorted(references.flags))
+    carry = Carry(text)
+    flags = set(references.flags)
+    rewritten: dict[int, list[int]] = {}
     for lineno, start, end in sorted(references.spans, reverse=True):
         raw = lines[lineno - 1].encode("utf-8")
         if raw[start:end] != old:
-            carry.flags.append((lineno, f"{rename.old} could not be located on this line"))
+            flags.add((lineno, 0, None, f"{rename.old} could not be located on this line"))
             continue
         lines[lineno - 1] = (raw[:start] + new + raw[end:]).decode("utf-8")
+        rewritten.setdefault(lineno, []).append(start)
         carry.lines.add(lineno - 1)
         carry.places += 1
     carry.text = "".join(lines)
+
+    for lineno, start, end, reason in sorted(flags, key=lambda flag: (flag[0], flag[1], flag[3])):
+        raw = lines[lineno - 1].rstrip("\r\n").encode("utf-8")
+        # Rewrites earlier on the same line moved this occurrence along.
+        moved = (len(new) - len(old)) * sum(1 for other in rewritten.get(lineno, []) if other < start)
+        first = len(raw[: start + moved].decode("utf-8"))
+        last = len(raw.decode("utf-8")) if end is None else len(raw[: end + moved].decode("utf-8"))
+        carry.flags.append((lineno, first, last, reason))
     return carry

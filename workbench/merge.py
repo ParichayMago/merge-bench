@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -40,6 +41,8 @@ class Flag:
     rename: Rename
     name: str
     line: int
+    start: int  # columns of the occurrence within the line
+    end: int
     reason: str
 
 
@@ -48,7 +51,7 @@ class MergedFile:
     source: Source
     merged: str
     conflicts: int
-    # Line index -> what put the line there: "left", "right", "both", "carried", "check", "conflict".
+    # Line index -> what put the line there: "left", "right", "both", "carried", "conflict".
     marks: dict[str, dict[int, str]]
 
     @property
@@ -102,20 +105,26 @@ def merge(sources: list[Source]) -> Merge:
             carried_lines[src.name] |= carry.lines
             if carry.places:
                 carried.append(Carried(rename, src.name, carry.places))
-            flags += [Flag(rename, src.name, line, reason) for line, reason in carry.flags]
+            flags += [Flag(rename, src.name, *flag) for flag in carry.flags]
 
     files = []
     for src in sources:
         marks = _marks(src, texts[src.name], carried_lines[src.name])
-        marks["merged"].update({flag.line - 1: "check" for flag in flags if flag.name == src.name})
         files.append(MergedFile(src, texts[src.name], conflicts[src.name], marks))
     return Merge(files, renames, carried, flags)
 
 
-def accept(result: Merge, out_dir: str | Path) -> list[Path]:
-    """Write the merged tree under out_dir and return the files written."""
+def accept(result: Merge, out_dir: str | Path, reviewed: Iterable[Flag] = ()) -> list[Path]:
+    """Write the merged tree under out_dir and return the files written.
+
+    `reviewed` are the flags a person has read and decided to keep as written; a merge with
+    any other flag is refused.
+    """
     if not result.clean:
         raise MergeError(f"{result.conflicts} conflict(s) left to resolve")
+    unread = len(set(result.flags) - set(reviewed))
+    if unread:
+        raise MergeError(f"{unread} flagged place(s) not yet checked")
     out_dir = Path(out_dir)
     targets = []
     for merged in result.files:

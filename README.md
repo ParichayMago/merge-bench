@@ -6,7 +6,7 @@ fixtures/base.py, fixtures/left.py and fixtures/right.py hold the original funct
 
 fixtures/receipt.py adds up three prices through `total`. Neither branch edits it, so a plain text merge would leave it importing a name that no longer exists; the workbench carries the rename into it. The receipt also has a local variable, an attribute and a keyword argument named `total`, which the rename must leave alone.
 
-An occurrence of the old name is rewritten only when it can only be the renamed function. One that might be, such as a name that is also assigned or a lookup by string, is left as written and listed under the panes.
+An occurrence of the old name is rewritten only when it can only be the renamed function. One that might be, such as a name that is also assigned or a lookup by string, is left as written and listed under the panes. Clicking an entry scrolls the merged result to that occurrence and highlights it; Keep as written clears the entry. Accept merge stays disabled until every entry is cleared.
 
 ## Running
 

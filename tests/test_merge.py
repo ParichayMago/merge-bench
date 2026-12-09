@@ -87,6 +87,53 @@ class FixtureMerge(unittest.TestCase):
         self.assertEqual(names(receipt.merged).count("subtotal"), 2)
         self.assertEqual(self.result.flags, [])
 
+    def test_module_attribute_is_renamed_and_an_objects_own_attribute_is_not(self):
+        caller = textwrap.dedent(
+            """\
+            from decimal import Decimal
+
+            import pricing
+            from pricing import total
+
+
+            class Summary:
+                def __init__(self, total):
+                    self.total = total
+
+
+            def receipt(prices):
+                summary = Summary(total(prices))
+                assert pricing.total(prices) == summary.total
+                return summary.total
+
+
+            if __name__ == "__main__":
+                print(receipt([Decimal("1.005"), Decimal("2.10"), Decimal("0.40")]))
+            """
+        )
+        pricing = self.sources[0]
+        result = merge([pricing, Source("receipt.py", caller, caller, caller)])
+        before, after = caller.splitlines(), result.files[1].merged.splitlines()
+        changed = [(old, new) for old, new in zip(before, after) if old != new]
+        self.assertEqual(
+            changed,
+            [
+                ("from pricing import total", "from pricing import subtotal"),
+                ("    summary = Summary(total(prices))", "    summary = Summary(subtotal(prices))"),
+                (
+                    "    assert pricing.total(prices) == summary.total",
+                    "    assert pricing.subtotal(prices) == summary.total",
+                ),
+            ],
+        )
+        self.assertIn("    return summary.total", after)
+        self.assertIn("        self.total = total", after)
+        self.assertEqual(result.flags, [])
+        self.assertEqual([(carried.name, carried.places) for carried in result.carried], [("receipt.py", 3)])
+        with tempfile.TemporaryDirectory() as tmp:
+            accept(result, tmp)
+            self.assertEqual(run_receipt(tmp), (0, "3.51", ""))
+
     def test_receipt_adds_three_prices_before_and_after(self):
         with tempfile.TemporaryDirectory() as tmp:
             before = Path(tmp, "before")
@@ -247,7 +294,7 @@ class Flags(unittest.TestCase):
         carry = carry_rename(RENAME, name, text)
         self.assertEqual(carry.text, text)
         self.assertEqual(carry.places, 0)
-        self.assertEqual(sorted({line for line, _ in carry.flags}), lines)
+        self.assertEqual(sorted({flag[0] for flag in carry.flags}), lines)
 
     def test_name_rebound_at_module_level(self):
         self.check("from pricing import total\ntotal = cached(total)\nx = total(a)\n", [1, 2, 3])
@@ -285,7 +332,7 @@ class Flags(unittest.TestCase):
         text = "from pricing import total\n\n\nclass Order:\n    total = total([1])\n"
         carry = carry_rename(RENAME, "caller.py", text)
         self.assertEqual(carry.text.splitlines()[4], "    total = total([1])")
-        self.assertEqual([line for line, _ in carry.flags], [5])
+        self.assertEqual([flag[0] for flag in carry.flags], [5])
 
     def test_module_name_rebound(self):
         self.check("import pricing\npricing = billing\nx = pricing.total(a)\n", [3])
@@ -303,8 +350,36 @@ class Flags(unittest.TestCase):
         self.assertEqual([(flag.name, flag.line) for flag in result.flags], [("receipt.py", 2)])
         self.assertIn("star import", result.flags[0].reason)
         self.assertEqual(result.files[1].merged, caller)
-        self.assertEqual(result.files[1].marks["merged"], {1: "check"})
         self.assertEqual(result.carried, [])
+
+    def test_flags_point_at_the_occurrence(self):
+        text = (
+            "from pricing import total\n"
+            "import pricing\n"
+            "total = cached(total)\n"
+            'x = pricing.total("\u20ac") + total(a) + getattr(pricing, "total")(a) + pricing.total(a)\n'
+        )
+        carry = carry_rename(RENAME, "caller.py", text)
+        lines = carry.text.splitlines()
+        self.assertEqual(
+            lines[3],
+            'x = pricing.subtotal("\u20ac") + total(a) + getattr(pricing, "total")(a) + pricing.subtotal(a)',
+        )
+        marked = [(line, start, lines[line - 1][start:end]) for line, start, end, _ in carry.flags]
+        self.assertEqual(marked, [(1, 20, "total"), (3, 15, "total"), (4, 28, "total"), (4, 56, '"total"')])
+
+    def test_accept_waits_for_every_flag_to_be_reviewed(self):
+        base = "def total(prices):\n    return sum(prices)\n"
+        caller = "from pricing import total\ntotal = cached(total)\nx = total([])\n"
+        result = merge([Source("pricing.py", base, base.replace("total", "subtotal"), base), Source("receipt.py", caller, caller, caller)])
+        self.assertEqual(len(result.flags), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            for reviewed in ([], result.flags[:2]):
+                with self.assertRaises(MergeError):
+                    accept(result, tmp, reviewed)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+            accept(result, tmp, result.flags)
+            self.assertEqual(Path(tmp, "receipt.py").read_text(), caller)
 
 
 def conflicting():
