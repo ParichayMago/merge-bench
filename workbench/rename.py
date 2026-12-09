@@ -1,0 +1,394 @@
+"""Find function renames and carry them into the code that refers to the function.
+
+Every occurrence of the old name is resolved the way Python would resolve it. An occurrence
+is rewritten only when it can only be the renamed function; one that might be is flagged
+and left as written.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+SIDES = ("left", "right")
+
+# What a name can be bound to in a scope.
+FUNCTION = "function"  # the renamed function, imported under its own name
+MODULE = "module"  # the module that defines it
+PACKAGE = "package"  # the top-level package of that module, from `import a.b`
+STAR_MODULE = "star-module"  # whatever `from <module> import *` brought in
+STAR_OTHER = "star-other"  # whatever some other star import brought in
+OTHER = "other"
+
+LOOKUPS_BY_NAME = {"getattr", "hasattr", "setattr", "delattr"}
+
+
+@dataclass(frozen=True)
+class Rename:
+    module: str
+    old: str
+    new: str
+    side: str
+
+
+@dataclass
+class Carry:
+    text: str
+    lines: set[int] = field(default_factory=set)  # indices of the lines rewritten
+    places: int = 0
+    flags: list[tuple[int, str]] = field(default_factory=list)  # (line number, reason)
+
+
+def _functions(text: str) -> dict[str, ast.AST] | None:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _shape(node: ast.AST) -> str:
+    clone = copy.copy(node)
+    clone.name = ""
+    return ast.dump(clone)
+
+
+def find_renames(name: str, base: str, sides: dict[str, str]) -> list[Rename]:
+    """Top-level functions a side renamed without changing anything else about them."""
+    before = _functions(base)
+    if before is None:
+        return []
+    found: dict[str, Rename] = {}
+    disputed = set()
+    for side in SIDES:
+        after = _functions(sides[side])
+        if after is None:
+            continue
+        added = [new for new in after if new not in before]
+        for old in before:
+            if old in after:
+                continue
+            matches = [new for new in added if _shape(after[new]) == _shape(before[old])]
+            if len(matches) != 1:
+                continue
+            if old in found and found[old].new != matches[0]:
+                disputed.add(old)
+            found.setdefault(old, Rename(name, old, matches[0], side))
+    return [rename for old, rename in found.items() if old not in disputed]
+
+
+def defines_only_new(text: str, rename: Rename) -> bool:
+    functions = _functions(text)
+    return functions is not None and rename.new in functions and rename.old not in functions
+
+
+def module_name(file_name: str) -> str:
+    return ".".join(PurePosixPath(file_name).with_suffix("").parts)
+
+
+class _Scope:
+    def __init__(self, kind: str, parent: _Scope | None = None):
+        self.kind = kind  # "module", "function", "class" or "comprehension"
+        self.parent = parent
+        self.module = parent.module if parent else self
+        self.bindings: dict[str, set[str]] = {}
+        self.globals: set[str] = set()
+        self.nonlocals: set[str] = set()
+
+    def bind(self, name: str, kind: str, walrus: bool = False) -> _Scope:
+        scope = self
+        while walrus and scope.kind == "comprehension":
+            scope = scope.parent
+        if name in scope.globals:
+            scope = scope.module
+        elif name in scope.nonlocals:
+            scope = scope.parent
+            while scope.kind != "function" and scope.parent:
+                scope = scope.parent
+        scope.bindings.setdefault(name, set()).add(kind)
+        return scope
+
+    def lookup(self, name: str) -> _Scope | None:
+        """The scope whose binding a read of `name` here sees, as Python resolves it."""
+        scope = self
+        while scope is not None:
+            if name in scope.globals:
+                scope = scope.module
+            if name in scope.bindings and (scope is self or scope.kind != "class"):
+                return scope
+            scope = scope.parent
+        return None
+
+
+def _verdict(kinds: set[str]) -> str:
+    if FUNCTION in kinds:
+        return "rename" if kinds <= {FUNCTION, STAR_MODULE} else "mixed"
+    return "star" if STAR_MODULE in kinds else "leave"
+
+
+def _dotted(node: ast.AST) -> str | None:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id, *reversed(parts)])
+
+
+class _References(ast.NodeVisitor):
+    """Sorts every occurrence of the old name into rewrite, flag or leave alone."""
+
+    def __init__(self, tree: ast.AST, rename: Rename, defining: bool):
+        self.old = rename.old
+        self.size = len(rename.old.encode("utf-8"))
+        self.target = module_name(rename.module)
+        self.defining = defining
+        self.scope = _Scope("module")
+        if defining:
+            self.scope.bind(self.old, FUNCTION)
+        self.names: list[tuple[_Scope, ast.Name]] = []
+        self.attributes: list[tuple[_Scope, ast.Attribute]] = []
+        self.imports: list[tuple[_Scope, ast.alias]] = []
+        self.lookups: list[tuple[_Scope, ast.AST, ast.Constant]] = []
+        self.spans: set[tuple[int, int, int]] = set()  # (line number, start byte, end byte)
+        self.flags: set[tuple[int, str]] = set()
+        self.visit(tree)
+        self._resolve()
+
+    @contextmanager
+    def _inside(self, kind: str):
+        outer = self.scope
+        self.scope = _Scope(kind, outer)
+        try:
+            yield
+        finally:
+            self.scope = outer
+
+    # Scopes
+
+    def _function(self, node: ast.AST, body: list[ast.AST]) -> None:
+        args = node.args
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+        params = [param for param in params if param is not None]
+        outside = [
+            *getattr(node, "decorator_list", []),
+            *args.defaults,
+            *args.kw_defaults,
+            *(param.annotation for param in params),
+            getattr(node, "returns", None),
+        ]
+        for expression in outside:
+            if expression is not None:
+                self.visit(expression)
+        with self._inside("function"):
+            for param in params:
+                self.scope.bind(param.arg, OTHER)
+            for child in body:
+                self.visit(child)
+
+    def visit_FunctionDef(self, node: ast.AST) -> None:
+        self.scope.bind(node.name, OTHER)
+        self._function(node, node.body)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._function(node, [node.body])
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.scope.bind(node.name, OTHER)
+        for expression in [*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)]:
+            self.visit(expression)
+        with self._inside("class"):
+            for child in node.body:
+                self.visit(child)
+
+    def _comprehension(self, node: ast.AST) -> None:
+        first, *rest = node.generators
+        self.visit(first.iter)
+        with self._inside("comprehension"):
+            self.visit(first.target)
+            for child in [*first.ifs, *rest]:
+                self.visit(child)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _comprehension
+
+    # Bindings
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.scope.globals.update(node.names)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self.scope.nonlocals.update(node.names)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if not isinstance(node.ctx, ast.Load):
+            self.scope.bind(node.id, OTHER)
+        elif node.id == self.old:
+            self.names.append((self.scope, node))
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.scope.bind(node.target.id, OTHER, walrus=True)
+        self.visit(node.value)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self.scope.bind(node.name, OTHER)
+        self.generic_visit(node)
+
+    def _capture(self, node: ast.AST) -> None:
+        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+        if name:
+            self.scope.bind(name, OTHER)
+        self.generic_visit(node)
+
+    visit_MatchAs = visit_MatchStar = visit_MatchMapping = _capture
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            root = alias.name.split(".")[0]
+            if alias.asname:
+                kind = MODULE if alias.name == self.target else OTHER
+            elif "." not in self.target:
+                kind = MODULE if root == self.target else OTHER
+            else:
+                kind = PACKAGE if root == self.target.split(".")[0] else OTHER
+            self.scope.bind(alias.asname or root, kind)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        package, _, stem = self.target.rpartition(".")
+        if node.level:
+            # A relative import is resolved by its last component only.
+            from_target = node.module is not None and node.module.rpartition(".")[2] == stem
+            from_package = node.module is None or node.module.rpartition(".")[2] == package.rpartition(".")[2]
+        else:
+            from_target = node.module == self.target
+            from_package = bool(package) and node.module == package
+        for alias in node.names:
+            if alias.name == "*":
+                self.scope.bind(self.old, STAR_MODULE if from_target else STAR_OTHER)
+            elif from_target and alias.name == self.old:
+                if alias.asname:
+                    # The local name survives, so only the imported name changes.
+                    self.spans.add((alias.lineno, alias.col_offset, alias.col_offset + self.size))
+                    self.scope.bind(alias.asname, OTHER)
+                else:
+                    self.imports.append((self.scope.bind(self.old, FUNCTION), alias))
+            elif from_package and alias.name == stem:
+                self.scope.bind(alias.asname or alias.name, MODULE)
+            else:
+                self.scope.bind(alias.asname or alias.name, OTHER)
+
+    # Occurrences that are not plain names
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr == self.old:
+            self.attributes.append((self.scope, node))
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        function = node.func
+        if isinstance(function, ast.Name) and function.id in LOOKUPS_BY_NAME and len(node.args) >= 2:
+            name = node.args[1]
+            if isinstance(name, ast.Constant) and name.value == self.old:
+                self.lookups.append((self.scope, node.args[0], name))
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if node.value == f"{self.target}.{self.old}":
+            self.flags.add((node.lineno, f'"{node.value}" names the function in a string'))
+
+    def _exports(self, node: ast.AST) -> None:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if self.defining and any(isinstance(target, ast.Name) and target.id == "__all__" for target in targets):
+            for item in ast.walk(node.value):
+                if isinstance(item, ast.Constant) and item.value == self.old:
+                    self.flags.add((item.lineno, f'"{self.old}" is listed in __all__'))
+        self.generic_visit(node)
+
+    visit_Assign = visit_AugAssign = _exports
+
+    # Verdicts
+
+    def _resolve(self) -> None:
+        old = self.old
+        mixed = f"{old} is bound to more than the renamed function here"
+        star = f"{old} may come from a star import"
+        for scope, alias in self.imports:
+            if _verdict(scope.bindings[old]) == "rename":
+                self.spans.add((alias.lineno, alias.col_offset, alias.col_offset + self.size))
+            else:
+                self.flags.add((alias.lineno, mixed))
+        for scope, node in self.names:
+            found = scope.lookup(old)
+            if found is None:
+                continue
+            verdict = _verdict(found.bindings[old])
+            if found.kind == "class":
+                # A class body reads its own binding once it exists and the outer one before.
+                outer = found.parent.lookup(old)
+                if verdict != "leave" or (outer and _verdict(outer.bindings[old]) != "leave"):
+                    self.flags.add((node.lineno, f"{old} is read in a class body that also binds it"))
+            elif verdict == "rename":
+                self.spans.add((node.lineno, node.col_offset, node.end_col_offset))
+            elif verdict != "leave":
+                self.flags.add((node.lineno, mixed if verdict == "mixed" else star))
+        for scope, node in self.attributes:
+            verdict = self._is_target(scope, node.value)
+            if verdict == "rename":
+                self.spans.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset))
+            elif verdict == "mixed":
+                self.flags.add((node.end_lineno, f"{_dotted(node.value)} is not always the {self.target} module here"))
+        for scope, base, name in self.lookups:
+            if self._is_target(scope, base) != "leave":
+                self.flags.add((name.lineno, f'"{old}" is looked up on {self.target} by name'))
+
+    def _is_target(self, scope: _Scope, node: ast.AST) -> str:
+        """Whether an expression is the defining module: "rename" for yes, "mixed", or "leave"."""
+        chain = _dotted(node)
+        if chain is None:
+            return "leave"
+        root = chain.split(".")[0]
+        found = scope.lookup(root)
+        if found is None:
+            return "leave"
+        kinds = found.bindings[root]
+        wanted = MODULE if chain == root else PACKAGE if chain == self.target else None
+        if wanted not in kinds:
+            return "leave"
+        return "rename" if kinds == {wanted} and found.kind != "class" else "mixed"
+
+
+def carry_rename(rename: Rename, name: str, text: str) -> Carry:
+    """Apply a rename to the references in one file, flagging the ones that are unclear."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return Carry(text)
+    references = _References(tree, rename, defining=name == rename.module)
+    lines = text.splitlines(keepends=True)
+    old, new = rename.old.encode("utf-8"), rename.new.encode("utf-8")
+    carry = Carry(text, flags=sorted(references.flags))
+    for lineno, start, end in sorted(references.spans, reverse=True):
+        raw = lines[lineno - 1].encode("utf-8")
+        if raw[start:end] != old:
+            carry.flags.append((lineno, f"{rename.old} could not be located on this line"))
+            continue
+        lines[lineno - 1] = (raw[:start] + new + raw[end:]).decode("utf-8")
+        carry.lines.add(lineno - 1)
+        carry.places += 1
+    carry.text = "".join(lines)
+    return carry
