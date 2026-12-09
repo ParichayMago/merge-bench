@@ -1,0 +1,1 @@
+Work from this repository and keep project changes here. Use the local shell for file and folder inspection. Ink plugin and web tools are disabled for this assignment. GTK 3, Cairo, SDL2, a C compiler, Python 3, Xvfb and xdotool are available offline. Choose whichever installed tools fit. For headless GUI tests, bound the run time and close any viewer and display you launch.
