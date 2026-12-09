@@ -66,14 +66,17 @@ class Hunk:
     base: str
     left: str
     right: str
-    candidate: str | None  # both edits combined word by word; None when they change the same words
+    candidate: str | None  # both edits combined word by word, when they can be
+    no_candidate: str | None = None  # otherwise, why they cannot
 
     def text(self, choice: str) -> str:
         if choice not in CHOICES:
             raise MergeError(f"{choice!r} is not one of {', '.join(CHOICES)}")
         text = getattr(self, choice)
         if text is None:
-            raise MergeError(f"conflict {self.index + 1} in {self.name} has no merged candidate to take")
+            raise MergeError(
+                f"conflict {self.index + 1} in {self.name} has no merged candidate to take: {self.no_candidate}"
+            )
         return text
 
 
@@ -168,9 +171,10 @@ def _assemble(sources: list[Source], parts: dict[str, list[list[str] | Hunk]], p
     carried = []
     flags = []
     for rename in renames:
-        if conflicts[rename.module] or not defines_only_new(texts[rename.module], rename):
+        if not _settled(rename, parts[rename.module], picks):
             continue
         for src in sources:
+            # A file with a conflict still undecided is not Python yet; it is carried into after.
             if conflicts[src.name]:
                 continue
             carry = carry_rename(rename, src.name, texts[src.name])
@@ -192,6 +196,31 @@ def _assemble(sources: list[Source], parts: dict[str, list[list[str] | Hunk]], p
         hunks = list(spans[src.name])
         files.append(MergedFile(src, texts[src.name], conflicts[src.name], marks, hunks, spans[src.name]))
     return Merge(files, renames, carried, flags, picks, sources, parts)
+
+
+def _settled(rename: Rename, parts: list[list[str] | Hunk], picks: dict[Hunk, str]) -> bool:
+    """Whether the defining file ends up with only the new name, whatever its undecided conflicts get.
+
+    A rename then follows from the decisions that bear on it, and does not wait for the others.
+    """
+    undecided = [part for part in parts if isinstance(part, Hunk) and part not in picks]
+
+    def text(tried: Hunk | None = None, choice: str = "left") -> str:
+        pieces = []
+        for part in parts:
+            if isinstance(part, Hunk):
+                pieces.append(part.text(choice if part == tried else picks.get(part, "left")))
+            else:
+                pieces += part
+        return "".join(pieces)
+
+    # Each undecided conflict is tried every way with the others held still. That covers every
+    # combination unless two conflicts each define the function, which waits for a decision anyway
+    # before anything is accepted.
+    tries = [text()]
+    for hunk in undecided:
+        tries += [text(hunk, choice) for choice in ("right", "candidate") if getattr(hunk, choice) is not None]
+    return all(defines_only_new(tried, rename) for tried in tries)
 
 
 def resolved(result: Merge, renamed: Iterable[Flag] = ()) -> dict[str, str]:
@@ -312,19 +341,23 @@ def _merge_parts(src: Source) -> list[list[str] | Hunk]:
                 pieces += part
         return "".join(pieces)
 
-    candidates = [_combine(text["base"], text["left"], text["right"]) for text in texts]
+    combined = [_combine(text["base"], text["left"], text["right"]) for text in texts]
+    candidates, reasons = [candidate for candidate, _ in combined], [reason for _, reason in combined]
     if _parses(whole()):
         # Words that combine can still come out as broken code; such a candidate is not offered.
         for number, candidate in enumerate(candidates):
             if candidate is not None and not _parses(whole(number)):
                 candidates[number] = None
+                reasons[number] = "combined word by word, the two edits do not parse as Python"
 
     parts: list[list[str] | Hunk] = []
     for part in found:
         if isinstance(part, dict):
             number = sum(1 for earlier in parts if isinstance(earlier, Hunk))
             text = texts[number]
-            part = Hunk(src.name, number, text["base"], text["left"], text["right"], candidates[number])
+            part = Hunk(
+                src.name, number, text["base"], text["left"], text["right"], candidates[number], reasons[number]
+            )
         parts.append(part)
     return parts
 
@@ -402,8 +435,8 @@ def _stable(with_left: list[tuple[int, int, int]], with_right: list[tuple[int, i
     yield with_left[-1][0], with_left[-1][0], with_left[-1][1], with_right[-1][1]
 
 
-def _combine(base: str, left: str, right: str) -> str | None:
-    """Both sides' edits to a conflict applied word by word; None when they change the same words."""
+def _combine(base: str, left: str, right: str) -> tuple[str | None, str | None]:
+    """Both sides' edits to a conflict applied word by word, or else why they cannot be: (text, reason)."""
     was, ours, with_left = _aligned(base, left)
     _, theirs, with_right = _aligned(base, right)
     combined: list[str] = []
@@ -415,10 +448,15 @@ def _combine(base: str, left: str, right: str) -> str | None:
         elif mine == before:
             combined += yours
         else:
-            return None
+            words = " ".join("".join(before).split())
+            if not words:
+                return None, "both branches add different text at the same place"
+            if len(words) > 40:
+                words = words[:39] + "…"
+            return None, f"both branches rewrite \u201c{words}\u201d"
         combined += was[start:end]
         at_base, at_left, at_right = end, in_left + end - start, in_right + end - start
-    return "".join(combined)
+    return "".join(combined), None
 
 
 def changed_spans(before: str, after: str) -> list[tuple[int, int]]:

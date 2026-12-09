@@ -522,7 +522,8 @@ class Flags(unittest.TestCase):
 
 CONFLICT_SET = FIXTURES / "conflict"
 HEAD = "from decimal import Decimal, ROUND_HALF_UP\n\n\n"
-# What each choice for the conflict set's one conflict leaves in pricing.py, and what that prints.
+# What each choice for the conflict set's first conflict, over the rounding, leaves in pricing.py,
+# and the function and sum that gives for 1.005 and 2.10.
 CHOSEN = {
     "left": (
         "def subtotal(prices):\n"
@@ -543,6 +544,30 @@ CHOSEN = {
         "subtotal 3.11",
     ),
 }
+
+
+# The second conflict is over the return line of label(); nothing combines the two rewrites of it.
+LABEL_BASE = '    return f"{amount} USD"\n'
+LABEL = {"left": '    return f"{amount} US$"\n', "right": '    return f"USD {amount}"\n'}
+LABELS = {"left": "1 US$", "right": "USD 1"}  # what label(1) gives with each
+
+
+def pricing(rounding, label):
+    """The conflict set's pricing.py with a version taken for each of its two conflicts."""
+    return HEAD + CHOSEN[rounding][0] + "\n\ndef label(amount):\n" + LABEL[label]
+
+
+def run_label(tree):
+    proc = subprocess.run(
+        [sys.executable, "-c", "import pricing; print(pricing.label(1))"], cwd=tree, capture_output=True, text=True
+    )
+    return proc.returncode, proc.stdout.strip(), proc.stderr
+
+
+def tree_bytes(tree):
+    """Every file under a directory with its bytes, leaving out what Python caches on a run."""
+    files = (path for path in sorted(Path(tree).rglob("*")) if path.is_file() and "__pycache__" not in path.parts)
+    return {str(path.relative_to(tree)): path.read_bytes() for path in files}
 
 
 # What the conflict set's receipt prints once each choice is accepted, and the only lines of it
@@ -580,12 +605,16 @@ def rename_beside_a_conflict(caller="from pricing import total\n\nprint(total([1
 
 
 class ConflictFixture(unittest.TestCase):
-    """The second fixture set: both branches edit the return line, so a person has to decide."""
+    """The second fixture set: the branches collide in two places, each for a person to decide."""
 
     def setUp(self):
         self.result = conflict_set()
-        self.hunk = self.result.hunks[0]
+        self.rounding, self.label = self.result.hunks
         self.receipt = Path(CONFLICT_SET, "receipt.py").read_text()
+
+    def decided(self, rounding=None, label=None):
+        picks = {self.rounding: rounding, self.label: label}
+        return decide(self.result, {hunk: choice for hunk, choice in picks.items() if choice})
 
     def test_set_stands_apart_from_the_clean_one(self):
         self.assertEqual([merged.name for merged in self.result.files], ["pricing.py", "receipt.py"])
@@ -604,10 +633,11 @@ class ConflictFixture(unittest.TestCase):
         self.assertEqual(
             base,
             HEAD + 'def total(prices):\n    total = sum(prices, Decimal("0"))\n'
-            '    return total.quantize(Decimal("0.01"))\n',
+            '    return total.quantize(Decimal("0.01"))\n'
+            "\n\ndef label(amount):\n" + LABEL_BASE,
         )
-        self.assertEqual(left, HEAD + CHOSEN["left"][0])
-        self.assertEqual(right, HEAD + CHOSEN["right"][0])
+        self.assertEqual(left, pricing("left", "left"))
+        self.assertEqual(right, pricing("right", "right"))
 
     def test_receipt_uses_the_name_as_function_local_and_attribute(self):
         lines = self.receipt.splitlines()
@@ -626,113 +656,171 @@ class ConflictFixture(unittest.TestCase):
             Path(tmp, "pricing.py").write_text(Path(CONFLICT_SET, "base.py").read_text())
             Path(tmp, "receipt.py").write_text(self.receipt)
             self.assertEqual(run_receipt(tmp), (0, "3.10", ""))
+            self.assertEqual(run_label(tmp), (0, "1 USD", ""))
 
     def test_rename_is_seen_though_left_renames_the_local_with_it(self):
         self.assertEqual(self.result.renames, [RENAME])
 
-    def test_receipt_is_left_alone_until_the_conflict_is_decided(self):
-        self.assertEqual(self.result.files[1].merged, self.receipt)
-        self.assertEqual(self.result.carried, [])
-        self.assertEqual(self.result.flags, [])
-        self.assertEqual(self.result.files[1].marks["merged"], {})
-
-    def test_receipt_follows_the_rename_only_where_the_choice_keeps_it(self):
-        for choice in ("candidate", "left"):
-            with self.subTest(choice):
-                result = decide(self.result, {self.hunk: choice})
-                receipt = result.files[1]
-                self.assertEqual(changed_lines(self.receipt, receipt.merged), CARRIED)
-                self.assertEqual([(carried.name, carried.places) for carried in result.carried], [("receipt.py", 2)])
-                self.assertEqual(receipt.marks["merged"], {2: "carried", 23: "carried"})
-                self.assertEqual(names(receipt.merged).count("subtotal"), 2)
-                self.assertEqual(names(receipt.merged).count("total"), names(self.receipt).count("total") - 2)
-                # Nothing is left for a person to clear.
-                self.assertEqual(result.flags, [])
-        right = decide(self.result, {self.hunk: "right"})
-        self.assertEqual(right.files[1].merged, self.receipt)
-        self.assertEqual((right.carried, right.flags), ([], []))
-        self.assertEqual(right.files[1].marks["merged"], {})
-
-    def test_each_accepted_receipt_runs_and_right_comes_back_byte_for_byte(self):
-        original = Path(CONFLICT_SET, "receipt.py").read_bytes()
-        for choice, printed in PRINTS.items():
-            with self.subTest(choice), tempfile.TemporaryDirectory() as tmp:
-                # No flags are passed as kept or renamed: there are none to decide.
-                accept(decide(self.result, {self.hunk: choice}), tmp)
-                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["pricing.py", "receipt.py"])
-                written = Path(tmp, "receipt.py").read_bytes()
-                if choice == "right":
-                    self.assertEqual(written, original)
-                else:
-                    self.assertEqual(changed_lines(original.decode(), written.decode()), CARRIED)
-                self.assertEqual(run_receipt(tmp), (0, printed, ""))
-
-    def test_edits_to_the_return_line_are_one_conflict_left_undecided(self):
+    def test_two_conflicts_are_left_undecided(self):
         self.assertFalse(self.result.clean)
-        self.assertEqual(self.result.conflicts, 1)
-        self.assertEqual(len(self.result.hunks), 1)
+        self.assertEqual(self.result.conflicts, 2)
         self.assertEqual(self.result.picks, {})
-        self.assertEqual((self.hunk.left, self.hunk.right), (CHOSEN["left"][0], CHOSEN["right"][0]))
-        self.assertEqual(self.hunk.base, Path(CONFLICT_SET, "base.py").read_text()[len(HEAD) :])
-        merged = self.result.files[0].merged
-        self.assertEqual(
-            merged, HEAD + "<<<<<<< left\n" + self.hunk.left + "=======\n" + self.hunk.right + ">>>>>>> right\n"
-        )
-        self.assertEqual(self.result.files[0].spans, {self.hunk: (3, 12)})
+        self.assertEqual((self.rounding.index, self.label.index), (0, 1))
+        self.assertEqual((self.rounding.left, self.rounding.right), (CHOSEN["left"][0], CHOSEN["right"][0]))
+        label = self.label
+        self.assertEqual((label.left, label.base, label.right), (LABEL["left"], LABEL_BASE, LABEL["right"]))
+        rounding = "<<<<<<< left\n" + self.rounding.left + "=======\n" + self.rounding.right + ">>>>>>> right\n"
+        label = "<<<<<<< left\n" + LABEL["left"] + "=======\n" + LABEL["right"] + ">>>>>>> right\n"
+        self.assertEqual(self.result.files[0].merged, HEAD + rounding + "\n\ndef label(amount):\n" + label)
+        self.assertEqual(self.result.files[0].spans, {self.rounding: (3, 12), self.label: (15, 20)})
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(MergeError, "1 conflict"):
+            with self.assertRaisesRegex(MergeError, "2 conflict"):
                 accept(self.result, tmp)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_candidate_combines_both_edits_and_is_only_offered(self):
-        self.assertEqual(self.hunk.candidate, CHOSEN["candidate"][0])
+    def test_candidate_combines_the_rounding_edits_and_is_only_offered(self):
+        self.assertEqual(self.rounding.candidate, CHOSEN["candidate"][0])
+        self.assertIsNone(self.rounding.no_candidate)
         wanted = '    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)'
-        self.assertIn(wanted, self.hunk.candidate.splitlines())
+        self.assertIn(wanted, self.rounding.candidate.splitlines())
         self.assertNotIn(wanted, self.result.files[0].merged.splitlines())
 
-    def test_each_choice_gives_its_own_file_and_its_own_sum(self):
-        for choice, (function, printed) in CHOSEN.items():
-            with self.subTest(choice):
-                result = decide(self.result, {self.hunk: choice})
-                self.assertTrue(result.clean)
-                self.assertEqual(result.picks, {self.hunk: choice})
-                self.assertEqual(result.hunks, [self.hunk])
-                self.assertEqual(result.files[0].merged, HEAD + function)
-                self.assertEqual(result.files[0].spans, {self.hunk: (3, 6)})
-                with tempfile.TemporaryDirectory() as tmp:
-                    accept(result, tmp)
-                    self.assertEqual(Path(tmp, "pricing.py").read_text(), HEAD + function)
-                    self.assertEqual(run_pricing(tmp), (0, printed, ""))
-        # Deciding does not change the merge it started from.
-        self.assertFalse(self.result.clean)
+    def test_label_has_no_candidate_and_says_why(self):
+        self.assertIsNone(self.label.candidate)
+        self.assertEqual(self.label.no_candidate, "both branches rewrite \u201cUSD\u201d")
+        with self.assertRaisesRegex(MergeError, "no merged candidate to take: both branches rewrite"):
+            self.decided("candidate", "candidate")
 
-    def test_choice_can_be_given_with_the_merge(self):
+    def test_deciding_one_conflict_leaves_the_other_as_it_was(self):
+        blocks = {
+            hunk: "".join(self.result.files[0].merged.splitlines(keepends=True)[start:end])
+            for hunk, (start, end) in self.result.files[0].spans.items()
+        }
+        only_rounding = self.decided(rounding="candidate")
+        self.assertEqual((only_rounding.conflicts, only_rounding.picks), (1, {self.rounding: "candidate"}))
+        self.assertEqual(
+            only_rounding.files[0].merged,
+            HEAD + CHOSEN["candidate"][0] + "\n\ndef label(amount):\n" + blocks[self.label],
+        )
+        self.assertEqual(only_rounding.files[0].spans, {self.rounding: (3, 6), self.label: (9, 14)})
+
+        only_label = self.decided(label="right")
+        self.assertEqual((only_label.conflicts, only_label.picks), (1, {self.label: "right"}))
+        self.assertEqual(
+            only_label.files[0].merged, HEAD + blocks[self.rounding] + "\n\ndef label(amount):\n" + LABEL["right"]
+        )
+        for half in (only_rounding, only_label):
+            self.assertFalse(half.clean)
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(MergeError, "1 conflict"):
+                    accept(half, tmp)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+        # Deciding does not change the merge it started from.
+        self.assertEqual((self.result.conflicts, self.result.picks), (2, {}))
+
+    def test_every_pair_of_choices_gives_the_same_file_in_either_order(self):
+        for rounding in CHOSEN:
+            for label in LABEL:
+                with self.subTest(rounding=rounding, label=label):
+                    one_way = decide(self.decided(rounding=rounding), {self.rounding: rounding, self.label: label})
+                    other_way = decide(self.decided(label=label), {self.label: label, self.rounding: rounding})
+                    self.assertTrue(one_way.clean)
+                    self.assertEqual(one_way.files[0].merged, pricing(rounding, label))
+                    for one, other in zip(one_way.files, other_way.files):
+                        self.assertEqual((one.merged, one.marks, one.spans), (other.merged, other.marks, other.spans))
+                    self.assertEqual(one_way.picks, other_way.picks)
+                    self.assertEqual((one_way.carried, one_way.flags), (other_way.carried, other_way.flags))
+
+    def test_changing_one_decision_keeps_the_other(self):
+        both = self.decided("candidate", "right")
+        changed = decide(both, {**both.picks, self.rounding: "left"})
+        self.assertEqual(changed.files[0].merged, pricing("left", "right"))
+        changed = decide(changed, {**changed.picks, self.label: "left"})
+        self.assertEqual(changed.files[0].merged, pricing("left", "left"))
+        self.assertEqual(both.files[0].merged, pricing("candidate", "right"))
+
+    def test_receipt_follows_the_rounding_decision_whatever_the_label(self):
+        for label in (None, "left", "right"):
+            for rounding in ("candidate", "left"):
+                with self.subTest(rounding=rounding, label=label):
+                    result = self.decided(rounding, label)
+                    receipt = result.files[1]
+                    self.assertEqual(changed_lines(self.receipt, receipt.merged), CARRIED)
+                    self.assertEqual([(c.name, c.places) for c in result.carried], [("receipt.py", 2)])
+                    self.assertEqual(receipt.marks["merged"], {2: "carried", 23: "carried"})
+                    self.assertEqual(names(receipt.merged).count("subtotal"), 2)
+                    self.assertEqual(names(receipt.merged).count("total"), names(self.receipt).count("total") - 2)
+                    # Nothing is left for a person to clear.
+                    self.assertEqual(result.flags, [])
+            for rounding in (None, "right"):
+                with self.subTest(rounding=rounding, label=label):
+                    # Undecided, the function may yet keep its name; with right it does.
+                    result = self.decided(rounding, label)
+                    self.assertEqual(result.files[1].merged, self.receipt)
+                    self.assertEqual((result.carried, result.flags), ([], []))
+                    self.assertEqual(result.files[1].marks["merged"], {})
+
+    def test_every_accepted_tree_runs_and_right_gives_the_receipt_back_byte_for_byte(self):
+        original = Path(CONFLICT_SET, "receipt.py").read_bytes()
+        for rounding, (_, function) in CHOSEN.items():
+            for label, labelled in LABELS.items():
+                with self.subTest(rounding=rounding, label=label), tempfile.TemporaryDirectory() as tmp:
+                    # No flags are passed as kept or renamed: there are none to decide.
+                    accept(self.decided(rounding, label), tmp)
+                    self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["pricing.py", "receipt.py"])
+                    self.assertEqual(Path(tmp, "pricing.py").read_text(), pricing(rounding, label))
+                    written = Path(tmp, "receipt.py").read_bytes()
+                    if rounding == "right":
+                        self.assertEqual(written, original)
+                    else:
+                        self.assertEqual(changed_lines(original.decode(), written.decode()), CARRIED)
+                    self.assertEqual(run_receipt(tmp), (0, PRINTS[rounding], ""))
+                    self.assertEqual(run_pricing(tmp), (0, function, ""))
+                    self.assertEqual(run_label(tmp), (0, labelled, ""))
+
+    def test_candidate_for_the_rounding_and_right_for_the_label(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as other:
+            accept(decide(self.decided(rounding="candidate"), {self.rounding: "candidate", self.label: "right"}), one)
+            accept(decide(self.decided(label="right"), {self.label: "right", self.rounding: "candidate"}), other)
+            self.assertEqual(run_receipt(one), (0, "3.11", ""))
+            self.assertEqual(run_label(one), (0, "USD 1", ""))
+            self.assertEqual(tree_bytes(one), tree_bytes(other))
+            self.assertEqual(sorted(tree_bytes(one)), ["pricing.py", "receipt.py"])
+
+    def test_choices_can_be_given_with_the_merge(self):
         sources = load_sources(parse_args(["--fixtures", str(CONFLICT_SET)]))
-        self.assertEqual(merge(sources, {self.hunk: "right"}).files[0].merged, HEAD + CHOSEN["right"][0])
+        result = merge(sources, {self.rounding: "right", self.label: "left"})
+        self.assertEqual(result.files[0].merged, pricing("right", "left"))
 
     def test_lines_of_a_decided_conflict_are_marked_by_where_they_came_from(self):
-        marks = {choice: decide(self.result, {self.hunk: choice}).files[0].marks["merged"] for choice in CHOSEN}
-        self.assertEqual(marks["left"], {3: "left", 4: "left", 5: "left"})
-        self.assertEqual(marks["right"], {5: "right"})
-        self.assertEqual(marks["candidate"], {3: "left", 4: "left", 5: "mixed"})
+        marks = {choice: self.decided(choice, "left").files[0].marks["merged"] for choice in CHOSEN}
+        self.assertEqual(marks["left"], {3: "left", 4: "left", 5: "left", 9: "left"})
+        self.assertEqual(marks["right"], {5: "right", 9: "left"})
+        self.assertEqual(marks["candidate"], {3: "left", 4: "left", 5: "mixed", 9: "left"})
+        self.assertEqual(self.decided("candidate", "right").files[0].marks["merged"][9], "right")
         self.assertEqual(set(self.result.files[0].marks["merged"].values()), {"left", "right", "conflict"})
 
     def test_words_each_branch_changed_can_be_told_apart(self):
-        hunk = self.hunk
-
         def words(before, after):
             return [after[start:end] for start, end in changed_spans(before, after)]
 
+        hunk = self.rounding
         self.assertEqual(words(hunk.base, hunk.left), ["subtotal", "value", "value"])
         self.assertEqual(words(hunk.base, hunk.right), [", rounding=ROUND_HALF_UP"])
         self.assertEqual(words(hunk.right, hunk.candidate), ["subtotal", "value", "value"])
         self.assertEqual(words(hunk.left, hunk.candidate), [", rounding=ROUND_HALF_UP"])
+        self.assertEqual(words(self.label.base, self.label.left), ["US$"])
+        self.assertEqual(words(self.label.base, self.label.right), ["USD "])
 
     @unittest.skipUnless(HAVE_GIT, "needs git, to see that it cannot merge the set either")
     def test_git_itself_cannot_merge_the_set(self):
         paths = [str(CONFLICT_SET / f"{side}.py") for side in ("left", "base", "right")]
         proc = real_run(["git", "merge-file", "-p", *paths], capture_output=True)
+        # Left to itself git reports one conflict: it joins two that are three lines apart or
+        # fewer. Asked for the base lines as well, as the workbench asks, it keeps them apart.
         self.assertEqual(proc.returncode, 1)
+        proc = real_run(["git", "merge-file", "-p", "--diff3", *paths], capture_output=True)
+        self.assertEqual(proc.returncode, 2)
 
 
 def function(head, *body):
@@ -817,6 +905,7 @@ class Decisions(unittest.TestCase):
         hunk = result.hunks[0]
         self.assertEqual((hunk.left, hunk.right), ("    return sum(prices, 0)\n", "    return sum(prices, 1)\n"))
         self.assertIsNone(hunk.candidate)
+        self.assertEqual(hunk.no_candidate, "both branches add different text at the same place")
         with self.assertRaisesRegex(MergeError, "no merged candidate"):
             decide(result, {hunk: "candidate"})
         self.assertTrue(decide(result, {hunk: "left"}).clean)
@@ -826,6 +915,7 @@ class Decisions(unittest.TestCase):
         result = merge([Source("s.py", "s = 'a b'\n", 's = "a b"\n', "s = 'a \"b'\n")])
         self.assertEqual(result.conflicts, 1)
         self.assertIsNone(result.hunks[0].candidate)
+        self.assertEqual(result.hunks[0].no_candidate, "combined word by word, the two edits do not parse as Python")
         # Text that is not Python to begin with is combined as it stands.
         prose = merge([Source("notes.txt", "one two three.\n", "One two three.\n", "one two four.\n")])
         self.assertEqual(prose.hunks[0].candidate, "One two four.\n")
@@ -854,21 +944,36 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(MergeError):
             decide(result, {conflicting().hunks[0]: "left"})
 
-    def test_rename_is_carried_once_its_file_is_decided(self):
+    def test_rename_does_not_wait_for_a_conflict_that_cannot_change_it(self):
         result = rename_beside_a_conflict()
         hunk = result.hunks[0]
         self.assertEqual((hunk.left, hunk.right), ("RATE = 2\n", "RATE = 3\n"))
         self.assertEqual([(rename.old, rename.new) for rename in result.renames], [("total", "subtotal")])
-        self.assertEqual(result.carried, [])
-        self.assertEqual(result.files[1].merged, result.files[1].source.base)
+        # RATE is still undecided, but the function is subtotal whichever way that goes.
+        renamed = "from pricing import subtotal\n\nprint(subtotal([1, 2]))\n"
+        self.assertEqual(result.conflicts, 1)
+        self.assertEqual([(carried.name, carried.places) for carried in result.carried], [("receipt.py", 2)])
+        self.assertEqual(result.files[1].merged, renamed)
+        self.assertIn("<<<<<<< left", result.files[0].merged)
         for choice, printed in (("left", "6"), ("right", "9")):
             with self.subTest(choice):
                 decided = decide(result, {hunk: choice})
                 self.assertEqual([(carried.name, carried.places) for carried in decided.carried], [("receipt.py", 2)])
-                self.assertEqual(decided.files[1].merged, "from pricing import subtotal\n\nprint(subtotal([1, 2]))\n")
+                self.assertEqual(decided.files[1].merged, renamed)
                 with tempfile.TemporaryDirectory() as tmp:
                     accept(decided, tmp)
                     self.assertEqual(run_receipt(tmp), (0, printed, ""))
+
+    def test_rename_waits_while_an_undecided_conflict_could_bring_the_old_name_back(self):
+        base = "def total(prices):\n    return sum(prices)\n\n\nRATE = 1\n"
+        left = base.replace("def total", "def subtotal").replace("RATE = 1", "RATE = 2")
+        right = base.replace("RATE = 1", "def total():\n    return 3")
+        caller = "from pricing import total\n"
+        result = merge([Source("pricing.py", base, left, right), Source("receipt.py", caller, caller, caller)])
+        hunk = result.hunks[0]
+        self.assertEqual(result.carried, [])
+        self.assertEqual(decide(result, {hunk: "right"}).carried, [])
+        self.assertEqual(decide(result, {hunk: "left"}).files[1].merged, "from pricing import subtotal\n")
 
     def test_lines_that_look_like_markers_are_kept_as_code(self):
         notes = 'NOTES = """\n<<<<<<< left\n||||||| base\n=======\n>>>>>>> right\n"""\n'

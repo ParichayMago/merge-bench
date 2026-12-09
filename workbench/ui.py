@@ -254,13 +254,22 @@ class Workbench(Gtk.Window):
 
     def _conflicts(self) -> Gtk.Widget:
         """Every conflict as one decision: its versions side by side, each with a button to take it."""
-        heading = Gtk.Label(xalign=0)
-        heading.set_markup(
-            "<b>Conflicts</b>  Both branches changed these lines, so nothing is chosen for you. "
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<b>Conflicts</b>")
+        self.counter = Gtk.Label(xalign=0)
+        self.counter.set_name("decided")
+        about = Gtk.Label(xalign=0)
+        about.set_text(
+            "Both branches changed these lines, so nothing is chosen for you. "
             "Take one version of each; the others stay here to reread, and you can change your mind."
         )
-        heading.set_ellipsize(Pango.EllipsizeMode.END)
+        about.set_ellipsize(Pango.EllipsizeMode.END)
+        heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        heading.pack_start(title, False, False, 0)
+        heading.pack_start(self.counter, False, False, 0)
+        heading.pack_start(about, True, True, 0)
         heading.set_margin_start(10)
+        heading.set_margin_end(10)
         heading.set_margin_top(8)
         heading.set_margin_bottom(4)
 
@@ -316,14 +325,17 @@ class Workbench(Gtk.Window):
         text = getattr(hunk, choice)
         column.view = column.take = column.take_label = None
         if text is None:
-            missing = Gtk.Label(xalign=0, yalign=0)
-            missing.set_text(
-                "Both branches changed the same words here, so their edits cannot be combined for you. "
-                "Take one branch's version."
+            # Nothing to take, so no button: the column says why instead.
+            column.missing = Gtk.Label(xalign=0, yalign=0)
+            column.missing.set_text(
+                f"No candidate for this one: {hunk.no_candidate}, so their edits cannot be combined for you. "
+                "Take the left or the right version."
             )
-            missing.set_line_wrap(True)
-            missing.set_max_width_chars(40)
-            column.pack_start(missing, True, True, 0)
+            column.missing.set_line_wrap(True)
+            column.missing.set_max_width_chars(40)
+            column.missing.set_margin_start(MARGIN)
+            column.missing.set_margin_top(4)
+            column.pack_start(column.missing, True, True, 0)
             return column
 
         view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
@@ -386,7 +398,7 @@ class Workbench(Gtk.Window):
 
     def _on_take_shortcut(self, _button: Gtk.Button, cycling: bool, hunk: Hunk, choice: str) -> bool:
         if cycling:
-            return False  # several conflicts share the shortcut: GTK moves between their buttons
+            return False  # something else shares the shortcut: GTK moves between the two
         # GTK would hold the press a quarter of a second before it counted as a click, and drop
         # an Alt+A typed in that time. Taking the version at once lets Accept follow straight away.
         self.take(hunk, choice)
@@ -426,6 +438,12 @@ class Workbench(Gtk.Window):
         """Bring every conflict's heading, outline and buttons in line with what has been taken."""
         told = {choice: text for choice, _, _, text, _ in VERSIONS}
         lines = {hunk: merged.spans[hunk][0] + 1 for merged in self.result.files for hunk in merged.hunks}
+        if self.cards:
+            self.counter.set_text(f"{len(self.picks)} of {len(self.cards)} decided")
+        # Alt+L, Alt+R and Alt+C belong to the first conflict still undecided, so that each
+        # shortcut means one button however many conflicts there are.
+        undecided = [hunk for hunk in self.cards if hunk not in self.picks]
+        current = undecided[0] if undecided and not self.accepted else None
         for number, (hunk, card) in enumerate(self.cards.items(), 1):
             taken = self.picks.get(hunk)
             where = f"{GLib.markup_escape_text(hunk.name)} line {lines[hunk]}"
@@ -443,7 +461,8 @@ class Workbench(Gtk.Window):
                     style.remove_class("taken")
                     column.heading.set_markup(f"<b>{column.title}</b>" + ("  not taken" if taken else ""))
                 if column.take is not None:
-                    column.take.set_label("✓ Taken" if choice == taken else column.take_label)
+                    label = column.take_label if hunk == current else column.take_label.replace("_", "")
+                    column.take.set_label("✓ Taken" if choice == taken else label)
                     column.take.set_sensitive(choice != taken and not self.accepted)
 
     def _show_flags(self) -> None:

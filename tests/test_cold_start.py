@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_merge import CARRIED, CHOSEN, CONFLICT_SET, HEAD, changed_lines, run_receipt
+from test_merge import CARRIED, CONFLICT_SET, changed_lines, pricing, run_label, run_receipt
 
 from workbench.__main__ import FIXTURES, ROOT
 
@@ -112,24 +112,27 @@ class ColdStart(unittest.TestCase):
         )
         self.assertEqual((receipt.returncode, receipt.stdout, receipt.stderr), (0, "3.51\n", ""))
 
-    def test_conflict_set_is_accepted_only_after_a_version_is_taken(self):
+    def test_conflict_set_is_accepted_only_after_both_conflicts_are_decided(self):
         workbench = self.open_workbench("--fixtures", str(FIXTURES / "conflict"))
 
-        # Accept merge is off while the conflict is undecided, so its shortcut does nothing.
-        self.xdotool("key", "alt+a")
+        # Accept merge is off while a conflict is undecided, so its shortcut does nothing:
+        # not at the start, and not after Alt+C has taken the candidate for the first of the two.
+        for key in ("alt+a", "alt+c", "alt+a"):
+            self.xdotool("key", key)
         time.sleep(0.7)
         self.assertIsNone(workbench.poll())
         self.assertFalse(self.out.exists())
 
-        # Alt+C is Take candidate; nothing else has to be touched before accepting.
-        self.xdotool("key", "alt+c")
+        # Alt+R is now Take right on the second conflict; nothing else has to be touched.
+        self.xdotool("key", "alt+r")
         self.xdotool("key", "alt+a")
-        self.wait_for(self.out / "pricing.py")
+        self.wait_for(self.out / "receipt.py")
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["pricing.py", "receipt.py"])
-        self.assertEqual((self.out / "pricing.py").read_text(), HEAD + CHOSEN["candidate"][0])
+        self.assertEqual((self.out / "pricing.py").read_text(), pricing("candidate", "right"))
         before, after = (CONFLICT_SET / "receipt.py").read_text(), (self.out / "receipt.py").read_text()
         self.assertEqual(changed_lines(before, after), CARRIED)
         self.assertEqual(run_receipt(self.out), (0, "3.11", ""))
+        self.assertEqual(run_label(self.out), (0, "USD 1", ""))
 
 
 if __name__ == "__main__":

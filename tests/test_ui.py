@@ -25,12 +25,16 @@ if HAVE_DISPLAY:
         CONFLICT_SET,
         GETATTR_RECEIPT,
         HEAD,
+        LABEL,
+        LABELS,
         PRINTS,
         changed_lines,
         conflict_set,
         conflicting,
-        rename_beside_a_conflict,
+        pricing,
+        run_label,
         run_receipt,
+        tree_bytes,
         two_conflicts,
     )
 
@@ -389,22 +393,27 @@ class RenameFlagInWindow(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_DISPLAY, "needs a display; run under xvfb-run")
 class ConflictWindow(unittest.TestCase):
-    """The conflict set in the window: one decision, three versions, nothing chosen for you."""
+    """The conflict set in the window: two decisions, each its own, nothing chosen for you."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.out = Path(self.tmp.name, "accepted")
         self.window = self.open(conflict_set())
-        self.hunk = self.window.result.hunks[0]
-        self.card = self.window.cards[self.hunk]
+        self.rounding, self.label = self.window.result.hunks
+        self.card = self.window.cards[self.rounding]
+        self.label_card = self.window.cards[self.label]
 
-    def open(self, result):
-        window = Workbench(result, self.out)
+    def open(self, result, out=None):
+        window = Workbench(result, out or self.out)
         self.addCleanup(window.destroy)
         window.show_all()
         settle()
         return window
+
+    def take(self, card, choice):
+        card.versions[choice].take.clicked()
+        settle()
 
     def pane(self, window=None):
         buffer = (window or self.window).views["merged"].get_buffer()
@@ -428,11 +437,20 @@ class ConflictWindow(unittest.TestCase):
         versions = (card or self.card).versions
         return [choice for choice, column in versions.items() if column.get_style_context().has_class("taken")]
 
+    def labels(self, card):
+        return [column.take.get_label() for column in card.versions.values() if column.take is not None]
+
+    def state(self, card):
+        """Everything a card shows about its own decision."""
+        headings = [column.heading.get_text() for column in card.versions.values()]
+        texts = [self.shown(choice, card) for choice, column in card.versions.items() if column.view is not None]
+        return card.title.get_text().split("  ·  ")[1], self.taken(card), headings, texts
+
     def assert_every_version_is_readable(self, card=None):
         """Each version shows all of its lines, however they wrap: not a one-line summary of them."""
         card = card or self.card
         hunk = card.hunk
-        views = {choice: card.versions[choice].view for choice in ("left", "right", "candidate")}
+        views = {choice: column.view for choice, column in card.versions.items() if column.view is not None}
 
         def cut_short(view):
             top, height = view.get_line_yrange(view.get_buffer().get_end_iter())
@@ -446,60 +464,185 @@ class ConflictWindow(unittest.TestCase):
             lines = len(hunk.text(choice).splitlines())
             self.assertGreaterEqual(view.get_allocated_height(), lines * self.window._line_height, choice)
 
-    def test_conflict_is_one_decision_with_its_versions_side_by_side(self):
-        self.assertEqual(list(self.window.cards), [self.hunk])
+    def test_each_conflict_is_its_own_decision_with_its_versions_side_by_side(self):
+        self.assertEqual(list(self.window.cards), [self.rounding, self.label])
+        self.assertTrue(self.card.title.get_text().startswith("Conflict 1 of 2  pricing.py line 4"))
+        self.assertTrue(self.label_card.title.get_text().startswith("Conflict 2 of 2  pricing.py line 16"))
         self.assertEqual(list(self.card.versions), ["left", "right", "candidate"])
         self.assert_every_version_is_readable()
         self.assertEqual(self.shown("left"), CHOSEN["left"][0])
         self.assertEqual(self.shown("right"), CHOSEN["right"][0])
         self.assertEqual(self.shown("candidate"), CHOSEN["candidate"][0])
+        self.assert_every_version_is_readable(self.label_card)
+        self.assertEqual(self.shown("left", self.label_card), LABEL["left"])
+        self.assertEqual(self.shown("right", self.label_card), LABEL["right"])
 
-        # Side by side, each under the pane it belongs with.
-        places = [column.translate_coordinates(self.window, 0, 0) for column in self.card.versions.values()]
-        self.assertEqual(len({y for _, y in places}), 1)
+        # Side by side, each under the pane it belongs with, one conflict under the other.
         panes = [self.window.scrollers[side].translate_coordinates(self.window, 0, 0) for side in self.window.views]
-        for (x, y), (pane_x, pane_y) in zip(places, panes):
-            self.assertLessEqual(abs(x - pane_x), 4)
-            self.assertGreater(y, pane_y)
-        for column in self.card.versions.values():
-            self.assertTrue(column.take.is_ancestor(column))
-            self.assertTrue(column.take.get_mapped())
+        rows = []
+        for card in (self.card, self.label_card):
+            places = [column.translate_coordinates(self.window, 0, 0) for column in card.versions.values()]
+            self.assertEqual(len({y for _, y in places}), 1)
+            for (x, y), (pane_x, pane_y) in zip(places, panes):
+                self.assertLessEqual(abs(x - pane_x), 4)
+                self.assertGreater(y, pane_y)
+            rows.append(places[0][1])
+            for column in card.versions.values():
+                if column.take is not None:
+                    self.assertTrue(column.take.is_ancestor(column))
+                    self.assertTrue(column.take.get_mapped())
+        self.assertGreater(rows[1], rows[0])
+
+    def test_label_has_no_candidate_to_take_and_its_card_says_why(self):
+        column = self.label_card.versions["candidate"]
+        self.assertIsNone(column.take)
+        self.assertIsNone(column.view)
+
+        def buttons(widget):
+            if isinstance(widget, Gtk.Button):
+                yield widget
+            elif isinstance(widget, Gtk.Container):
+                for child in widget.get_children():
+                    yield from buttons(child)
+
+        self.assertEqual(list(buttons(column)), [])
+        self.assertEqual(len(list(buttons(self.label_card))), 2)
+        self.assertEqual(len(list(buttons(self.card))), 3)
+        self.assertEqual(column.heading.get_text(), "Merged candidate")
+        self.assertTrue(column.missing.get_mapped())
+        self.assertEqual(
+            column.missing.get_text(),
+            "No candidate for this one: both branches rewrite \u201cUSD\u201d, so their edits cannot be combined "
+            "for you. Take the left or the right version.",
+        )
+        # It stays that way once the conflict is decided.
+        self.take(self.label_card, "right")
+        self.assertEqual(list(buttons(column)), [])
+        self.assertEqual(column.heading.get_text(), "Merged candidate  not taken")
+        self.assertTrue(column.missing.get_mapped())
 
     def test_nothing_is_chosen_to_begin_with(self):
         self.assertEqual(self.window.picks, {})
-        self.assertEqual(self.taken(), [])
-        self.assertTrue(all(column.take.get_sensitive() for column in self.card.versions.values()))
-        self.assertEqual(
-            [column.take.get_label() for column in self.card.versions.values()],
-            ["Take _left", "Take _right", "Take _candidate"],
-        )
-        self.assertIn("undecided", self.card.title.get_text())
+        self.assertEqual(self.window.counter.get_text(), "0 of 2 decided")
+        self.assertTrue(self.window.counter.get_mapped())
+        for card in (self.card, self.label_card):
+            self.assertEqual(self.taken(card), [])
+            self.assertIn("undecided", card.title.get_text())
+            self.assertTrue(all(column.take.get_sensitive() for column in card.versions.values() if column.take))
         self.assertFalse(self.window.accept_button.get_sensitive())
-        self.assertEqual(self.window.status.get_text(), "1 conflict to decide before you can accept.")
+        self.assertEqual(self.window.status.get_text(), "2 conflicts to decide before you can accept.")
         pane = self.pane()
-        self.assertIn("<<<<<<< left", pane)
+        self.assertEqual(pane.count("<<<<<<< left"), 2)
         self.assertNotIn('    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)', pane)
-        self.assertIn("pricing.py  1 conflict to decide", pane)
+        self.assertIn("pricing.py  2 conflicts to decide", pane)
 
-    def test_accept_cannot_be_forced_before_the_decision(self):
-        self.window.accept_button.clicked()
-        self.window._on_accept(self.window.accept_button)
+    def test_accept_cannot_be_forced_before_every_decision(self):
+        for left, picked in ((2, None), (1, self.card), (1, None)):
+            if picked:
+                self.take(picked, "candidate")
+            self.window.accept_button.clicked()
+            self.window._on_accept(self.window.accept_button)
+            settle()
+            self.assertFalse(self.out.exists())
+            self.assertIn(f"{left} conflict(s) left to decide", self.window.status.get_text())
+            self.assertFalse(self.window.accepted)
+
+    def test_counter_reads_one_then_two_of_two_and_accept_waits_for_it(self):
+        label_before = self.state(self.label_card)
+        label_block = self.merged("pricing.py")[-5:]
+        self.assertEqual(label_block[0], "<<<<<<< left")
+
+        self.take(self.card, "candidate")
+        self.assertEqual(self.window.counter.get_text(), "1 of 2 decided")
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.assertEqual(self.window.picks, {self.rounding: "candidate"})
+        # The label conflict is exactly as it was, on its card and in the merged pane.
+        self.assertEqual(self.state(self.label_card), label_before)
+        self.assertEqual(self.merged("pricing.py")[-5:], label_block)
+        self.assertEqual(self.merged("pricing.py")[:6], (HEAD + CHOSEN["candidate"][0]).splitlines())
+        self.assertIn("pricing.py  1 conflict to decide", self.pane())
+        self.assertTrue(
+            self.window.status.get_text().startswith(
+                "1 conflict to decide before you can accept (merged candidate taken for 1 conflict so far)."
+            )
+        )
+
+        rounding_before = self.state(self.card)
+        self.take(self.label_card, "right")
+        self.assertEqual(self.window.counter.get_text(), "2 of 2 decided")
+        self.assertTrue(self.window.accept_button.get_sensitive())
+        self.assertEqual(self.window.picks, {self.rounding: "candidate", self.label: "right"})
+        self.assertEqual(self.state(self.card), rounding_before)
+        self.assertEqual(self.taken(self.label_card), ["right"])
+        self.assertEqual(self.merged("pricing.py"), pricing("candidate", "right").splitlines())
+        self.assertTrue(
+            self.window.status.get_text().startswith(
+                "Right taken for 1 conflict, merged candidate taken for 1 conflict. Rename"
+            )
+        )
+
+    def test_either_conflict_can_be_decided_first(self):
+        rounding_before = self.state(self.card)
+        rounding_block = self.merged("pricing.py")[3:12]
+        self.assertEqual((rounding_block[0], rounding_block[-1]), ("<<<<<<< left", ">>>>>>> right"))
+
+        self.take(self.label_card, "right")
+        self.assertEqual(self.window.counter.get_text(), "1 of 2 decided")
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.assertEqual(self.state(self.card), rounding_before)
+        self.assertEqual(self.merged("pricing.py")[3:12], rounding_block)
+        self.assertEqual(self.merged("pricing.py")[-1], LABEL["right"].rstrip("\n"))
+        self.assertEqual(self.taken(self.label_card), ["right"])
+
+        self.take(self.card, "candidate")
+        self.assertEqual(self.window.counter.get_text(), "2 of 2 decided")
+        self.assertTrue(self.window.accept_button.get_sensitive())
+        self.assertEqual(self.taken(self.label_card), ["right"])
+        self.assertEqual(self.merged("pricing.py"), pricing("candidate", "right").splitlines())
+
+    def test_taking_a_version_on_one_conflict_does_not_reset_the_other(self):
+        self.take(self.card, "candidate")
+        self.take(self.label_card, "right")
+        for card, other, choices in (
+            (self.card, self.label_card, ("left", "right", "candidate")),
+            (self.label_card, self.card, ("left", "right")),
+        ):
+            kept = self.state(other)
+            for choice in choices:
+                self.take(card, choice)
+                self.assertEqual(self.taken(card), [choice])
+                self.assertEqual(self.state(other), kept, (card.hunk.index, choice))
+                self.assertEqual(self.window.counter.get_text(), "2 of 2 decided")
+                self.assertTrue(self.window.accept_button.get_sensitive())
+                wanted = pricing(self.window.picks[self.rounding], self.window.picks[self.label])
+                self.assertEqual(self.merged("pricing.py"), wanted.splitlines())
+        self.assertEqual(self.window.picks, {self.rounding: "candidate", self.label: "right"})
+
+    def test_shortcuts_belong_to_the_first_conflict_still_undecided(self):
+        alt = Gdk.ModifierType.MOD1_MASK
+        self.assertEqual(self.labels(self.card), ["Take _left", "Take _right", "Take _candidate"])
+        self.assertEqual(self.labels(self.label_card), ["Take left", "Take right"])
+
+        self.assertTrue(self.window.mnemonic_activate(Gdk.KEY_c, alt))
         settle()
-        self.assertFalse(self.out.exists())
-        self.assertIn("1 conflict(s) left to decide", self.window.status.get_text())
-        self.assertFalse(self.window.accepted)
+        self.assertEqual(self.window.picks, {self.rounding: "candidate"})
+        self.assertEqual(self.labels(self.card), ["Take left", "Take right", "✓ Taken"])
+        self.assertEqual(self.labels(self.label_card), ["Take _left", "Take _right"])
+
+        # The label has no candidate, so Alt+C now means nothing; Alt+R is the label's, not the rounding's.
+        self.assertFalse(self.window.mnemonic_activate(Gdk.KEY_c, alt))
+        self.assertTrue(self.window.mnemonic_activate(Gdk.KEY_r, alt))
+        settle()
+        self.assertEqual(self.window.picks, {self.rounding: "candidate", self.label: "right"})
+        self.assertEqual(self.labels(self.card), ["Take left", "Take right", "✓ Taken"])
+        self.assertEqual(self.labels(self.label_card), ["Take left", "✓ Taken"])
+        self.assertFalse(self.window.mnemonic_activate(Gdk.KEY_l, alt))
+        self.assertEqual(self.window.picks, {self.rounding: "candidate", self.label: "right"})
 
     def test_taking_the_candidate_fills_the_merged_pane_and_keeps_every_version(self):
-        self.card.versions["candidate"].take.clicked()
-        settle()
-        self.assertEqual(self.window.picks, {self.hunk: "candidate"})
-        self.assertEqual(self.merged("pricing.py"), (HEAD + CHOSEN["candidate"][0]).splitlines())
-        self.assertNotIn("<<<<<<< left", self.pane())
-        self.assertTrue(self.window.accept_button.get_sensitive())
-        self.assertEqual(
-            self.window.status.get_text(),
-            "Merged candidate taken for 1 conflict. Rename total → subtotal carried into receipt.py (2 places).",
-        )
+        self.take(self.card, "candidate")
+        self.assertEqual(self.merged("pricing.py")[:6], (HEAD + CHOSEN["candidate"][0]).splitlines())
+        self.assertEqual(self.pane().count("<<<<<<< left"), 1)
 
         # What was not taken is still there in full, and can still be taken instead.
         self.assert_every_version_is_readable()
@@ -513,61 +656,85 @@ class ConflictWindow(unittest.TestCase):
         self.assertTrue(self.window.conflict_panel.get_mapped())
 
     def test_merged_pane_follows_a_change_of_mind(self):
+        self.take(self.label_card, "left")
         buffer = self.window.views["merged"].get_buffer()
-        first = self.window._rows["pricing.py"][0]
         tints = {
-            "candidate": {"left": [first + 3, first + 4], "mixed": [first + 5]},
-            "left": {"left": [first + 3, first + 4, first + 5]},
-            "right": {"right": [first + 5]},
+            "candidate": {"left": [3, 4, 9], "mixed": [5]},
+            "left": {"left": [3, 4, 5, 9]},
+            "right": {"right": [5], "left": [9]},
         }
         for choice in ("candidate", "left", "right", "candidate"):
-            self.card.versions[choice].take.clicked()
-            settle()
-            self.assertEqual(self.merged("pricing.py"), (HEAD + CHOSEN[choice][0]).splitlines(), choice)
+            self.take(self.card, choice)
+            first = self.window._rows["pricing.py"][0]
+            self.assertEqual(self.merged("pricing.py"), pricing(choice, "left").splitlines(), choice)
             self.assertEqual(self.taken(), [choice])
             for kind in ("left", "right", "mixed", "conflict"):
-                lines = sorted({line for line, _ in tagged(buffer, kind)})
+                lines = sorted({line - first for line, _ in tagged(buffer, kind)})
                 self.assertEqual(lines, tints[choice].get(kind, []), (choice, kind))
             self.assertTrue(self.window.accept_button.get_sensitive())
             self.assert_every_version_is_readable()
-        self.assertTrue(self.window.status.get_text().startswith("Merged candidate taken for 1 conflict. Rename"))
+        self.take(self.label_card, "right")
+        first = self.window._rows["pricing.py"][0]
+        self.assertEqual(sorted({line - first for line, _ in tagged(buffer, "right")}), [9])
 
-    def test_each_choice_is_accepted_and_adds_up_as_expected(self):
-        for choice, (function, _) in CHOSEN.items():
-            with self.subTest(choice):
-                out = Path(self.tmp.name, choice)
-                window = Workbench(conflict_set(), out)
-                self.addCleanup(window.destroy)
-                window.show_all()
-                settle()
-                card = window.cards[window.result.hunks[0]]
-                card.versions[choice].take.clicked()
-                settle()
+    def test_every_pair_of_choices_is_accepted_and_runs(self):
+        for number, (rounding, label) in enumerate((r, l) for r in CHOSEN for l in LABEL):
+            with self.subTest(rounding=rounding, label=label):
+                out = Path(self.tmp.name, f"{rounding}-{label}")
+                window = self.open(conflict_set(), out)
+                cards = [window.cards[hunk] for hunk in window.result.hunks]
+                order = [(cards[0], rounding), (cards[1], label)]
+                # Half of them the label first.
+                for card, choice in order[:: -1 if number % 2 else 1]:
+                    self.assertFalse(window.accept_button.get_sensitive())
+                    self.take(card, choice)
                 self.assertTrue(window.accept_button.get_sensitive())
                 window.accept_button.clicked()
                 settle()
                 self.assertEqual(sorted(path.name for path in out.iterdir()), ["pricing.py", "receipt.py"])
-                self.assertEqual((out / "pricing.py").read_text(), HEAD + function)
+                self.assertEqual((out / "pricing.py").read_text(), pricing(rounding, label))
                 for name in ("pricing.py", "receipt.py"):
                     self.assertEqual((out / name).read_text().splitlines(), self.merged(name, window))
-                self.assertEqual(run_receipt(out), (0, PRINTS[choice], ""))
+                self.assertEqual(run_receipt(out), (0, PRINTS[rounding], ""))
+                self.assertEqual(run_label(out), (0, LABELS[label], ""))
                 self.assertIn("Accepted with", window.status.get_text())
 
                 # Accepting settles it: the versions stay to read, the buttons no longer take.
                 self.assertFalse(window.accept_button.get_sensitive())
-                self.assertFalse(any(column.take.get_sensitive() for column in card.versions.values()))
-                self.assert_every_version_is_readable(card)
-                self.assertEqual(self.taken(card), [choice])
+                self.assertEqual(window.counter.get_text(), "2 of 2 decided")
+                for card, choice in order:
+                    takes = [column.take for column in card.versions.values() if column.take]
+                    self.assertFalse(any(take.get_sensitive() for take in takes))
+                    self.assert_every_version_is_readable(card)
+                    self.assertEqual(self.taken(card), [choice])
+                window.destroy()
 
-    def test_receipt_follows_the_choice_with_nothing_left_to_clear(self):
+    def test_the_two_picks_in_either_order_accept_the_same_tree(self):
+        trees, panes = [], []
+        for name, order in (("rounding-first", (0, 1)), ("label-first", (1, 0))):
+            out = Path(self.tmp.name, name)
+            window = self.open(conflict_set(), out)
+            cards = [window.cards[hunk] for hunk in window.result.hunks]
+            for index in order:
+                self.take(cards[index], ("candidate", "right")[index])
+            window.accept_button.clicked()
+            settle()
+            trees.append(tree_bytes(out))
+            panes.append(self.pane(window))
+            self.assertEqual(run_receipt(out), (0, "3.11", ""))
+            self.assertEqual(run_label(out), (0, "USD 1", ""))
+        self.assertEqual(sorted(trees[0]), ["pricing.py", "receipt.py"])
+        self.assertEqual(trees[0], trees[1])
+        self.assertEqual(panes[0], panes[1])
+        self.assertEqual(trees[0]["pricing.py"].decode(), pricing("candidate", "right"))
+
+    def test_receipt_follows_the_rounding_choice_with_nothing_left_to_clear(self):
         original = (CONFLICT_SET / "receipt.py").read_text()
         buffer = self.window.views["merged"].get_buffer()
         self.assertEqual(self.merged("receipt.py"), original.splitlines())
         self.assertEqual(tagged(buffer, "carried"), [])
 
-        for choice in ("candidate", "right", "left"):
-            self.card.versions[choice].take.clicked()
-            settle()
+        def check(choice):
             shown = "\n".join(self.merged("receipt.py")) + "\n"
             first = self.window._rows["receipt.py"][0]
             carried = [line - first for line, _ in tagged(buffer, "carried")]
@@ -580,11 +747,20 @@ class ConflictWindow(unittest.TestCase):
                 # The import and the call, and no other line.
                 self.assertEqual(sorted(set(carried)), [2, 23], choice)
                 self.assertIn("receipt.py  2 carried rename", self.pane())
-            # No flag is raised, so the choice alone is enough to accept.
+            # No flag is raised, so the choices alone are enough to accept.
             self.assertEqual(self.window.result.flags, [])
             self.assertEqual(tagged(buffer, "check"), [])
             self.assertFalse(hasattr(self.window, "flag_list"), choice)
-            self.assertTrue(self.window.accept_button.get_sensitive(), choice)
+
+        for choice in ("candidate", "right", "left"):
+            self.take(self.card, choice)
+            check(choice)
+            self.assertFalse(self.window.accept_button.get_sensitive(), choice)
+        # The label has no say in the receipt.
+        for label in ("right", "left"):
+            self.take(self.label_card, label)
+            check("left")
+            self.assertTrue(self.window.accept_button.get_sensitive(), label)
 
         self.window.accept_button.clicked()
         settle()
@@ -592,11 +768,15 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(run_receipt(self.out), (0, PRINTS["left"], ""))
 
     def test_right_alone_writes_the_receipt_back_byte_for_byte(self):
-        self.card.versions["right"].take.clicked()
+        self.take(self.card, "right")
+        self.take(self.label_card, "left")
         self.window.accept_button.clicked()
         settle()
         self.assertEqual((self.out / "receipt.py").read_bytes(), (CONFLICT_SET / "receipt.py").read_bytes())
-        self.assertEqual(self.window.status.get_text().split(" Wrote")[0], "Accepted with right taken for 1 conflict.")
+        self.assertEqual(
+            self.window.status.get_text().split(" Wrote")[0],
+            "Accepted with left taken for 1 conflict, right taken for 1 conflict.",
+        )
         self.assertEqual(run_receipt(self.out), (0, PRINTS["right"], ""))
 
     def test_versions_stay_whole_when_a_narrow_window_wraps_them(self):
@@ -614,8 +794,8 @@ class ConflictWindow(unittest.TestCase):
 
     def test_taking_a_version_does_not_resize_the_window(self):
         before = self.window.get_size()
-        for choice in ("candidate", "left", "right"):
-            self.card.versions[choice].take.clicked()
+        for card, choice in ((self.card, "candidate"), (self.label_card, "right"), (self.card, "left")):
+            card.versions[choice].take.clicked()
             settle(timeout=0.3, until=lambda: False)
             self.assertEqual(self.window.get_size(), before, choice)
 
@@ -630,10 +810,17 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(words("candidate", "left"), ["subtotal", "value", "value"])
         self.assertEqual(words("candidate", "right"), [", rounding=ROUND_HALF_UP"])
 
+        def label_words(choice, side):
+            return [text for _, text in tagged(self.label_card.versions[choice].view.get_buffer(), f"word-{side}")]
+
+        self.assertEqual((label_words("left", "left"), label_words("left", "right")), (["US$"], []))
+        self.assertEqual((label_words("right", "right"), label_words("right", "left")), (["USD "], []))
+
     def test_accept_waits_for_every_conflict(self):
         window = self.open(two_conflicts())
         first, second = (window.cards[hunk] for hunk in window.result.hunks)
         self.assertEqual(window.status.get_text(), "2 conflicts to decide before you can accept.")
+        self.assertEqual(window.counter.get_text(), "0 of 2 decided")
         self.assertIn("Conflict 1 of 2", first.title.get_text())
         self.assertIn("Conflict 2 of 2", second.title.get_text())
 
@@ -646,6 +833,7 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(self.pane(window)[1:6], ["<<<<<<< left", "a = 2", "=======", "a = 3", ">>>>>>> right"])
         self.assertEqual(self.pane(window)[-1], "b = 3")
         self.assertEqual((self.taken(first), self.taken(second)), ([], ["right"]))
+        self.assertEqual(window.counter.get_text(), "1 of 2 decided")
         self.assertIn("settings.py line 8", second.title.get_text())
 
         first.versions["left"].take.clicked()
@@ -665,6 +853,9 @@ class ConflictWindow(unittest.TestCase):
         card = window.cards[window.result.hunks[0]]
         self.assertIsNone(card.versions["candidate"].take)
         self.assertIsNone(card.versions["candidate"].view)
+        why = card.versions["candidate"].missing.get_text()
+        self.assertIn("both branches add different text at the same place", why)
+        self.assertEqual(window.counter.get_text(), "0 of 1 decided")
         self.assertEqual(self.shown("left", card), "    return sum(prices, 0)\n")
         self.assertEqual(self.shown("right", card), "    return sum(prices, 1)\n")
         card.versions["right"].take.clicked()
@@ -682,43 +873,59 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(self.pane(window)[1:], ["a", "c"])
         self.assertTrue(window.accept_button.get_sensitive())
 
-    def test_deciding_carries_the_rename_and_brings_its_flags(self):
+    def test_deciding_the_rounding_brings_the_rename_and_its_flags_and_undoing_it_takes_them_away(self):
         caller = 'from pricing import total\nimport pricing\n\nprint(total([1, 2]), getattr(pricing, "total")([1]))\n'
-        window = self.open(rename_beside_a_conflict(caller))
-        card = window.cards[window.result.hunks[0]]
+        source = load_sources(parse_args(["--fixtures", str(CONFLICT_SET)]))[0]
+        window = self.open(merge([source, Source("receipt.py", caller, caller, caller)]))
+        rounding, label = (window.cards[hunk] for hunk in window.result.hunks)
+        lookup = 'print(subtotal([1, 2]), getattr(pricing, "{}")([1]))'
         self.assertFalse(hasattr(window, "flag_list"))
-        self.assertIn("from pricing import total", self.pane(window))
+        self.assertEqual(self.merged("receipt.py", window), caller.splitlines())
 
-        card.versions["left"].take.clicked()
-        settle()
-        self.assertIn("from pricing import subtotal", self.pane(window))
-        self.assertIn("RATE = 2", self.pane(window))
+        self.take(rounding, "left")
+        self.assertIn(lookup.format("total"), self.pane(window))
         rows = window.flag_list.get_children()
         self.assertEqual(len(rows), 1)
         self.assertTrue(window.flag_panel.get_mapped())
         self.assertTrue(rows[0].text.get_text().endswith('receipt.py line 4: "total" is looked up on pricing by name'))
-        self.assertFalse(window.accept_button.get_sensitive())
         self.assertEqual(
             window.status.get_text().split(" Rename")[0],
-            "1 flagged place to check before you can accept (left taken for 1 conflict so far).",
+            "1 conflict to decide and 1 flagged place to check before you can accept "
+            "(left taken for 1 conflict so far).",
         )
-
         rows[0].rename.clicked()
         settle()
-        self.assertIn('print(subtotal([1, 2]), getattr(pricing, "subtotal")([1]))', self.pane(window))
-        self.assertTrue(window.accept_button.get_sensitive())
+        self.assertIn(lookup.format("subtotal"), self.pane(window))
+        self.assertFalse(window.accept_button.get_sensitive())
 
-        # Changing the decision keeps the flag's answer, since the flag itself did not change.
-        card.versions["right"].take.clicked()
-        settle()
-        self.assertIn("RATE = 3", self.pane(window))
-        self.assertIn('print(subtotal([1, 2]), getattr(pricing, "subtotal")([1]))', self.pane(window))
+        # Deciding the label keeps the flag's answer, since the flag itself did not change.
+        self.take(label, "right")
+        self.assertIn(lookup.format("subtotal"), self.pane(window))
         self.assertEqual(window.flag_list.get_children(), [])
         self.assertFalse(window.flag_panel.get_visible())
         self.assertTrue(window.accept_button.get_sensitive())
+
+        # With right the function keeps its name: nothing is carried and nothing is flagged.
+        self.take(rounding, "right")
+        self.assertEqual(self.merged("receipt.py", window), caller.splitlines())
+        self.assertEqual((window.result.flags, window.renamed, window.pending), ([], [], []))
+        self.assertFalse(window.flag_panel.get_visible())
+        self.assertTrue(window.accept_button.get_sensitive())
+
+        # Taking the rename again asks again.
+        self.take(rounding, "candidate")
+        self.assertIn(lookup.format("total"), self.pane(window))
+        rows = window.flag_list.get_children()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(window.flag_panel.get_mapped())
+        self.assertFalse(window.accept_button.get_sensitive())
+        self.assertEqual(self.taken(label), ["right"])
+        rows[0].rename.clicked()
+        settle()
+        self.assertTrue(window.accept_button.get_sensitive())
         window.accept_button.clicked()
         settle()
-        self.assertEqual(run_receipt(self.out), (0, "9 3", ""))
+        self.assertEqual(run_receipt(self.out), (0, "3.00 1.00", ""))
 
 
 if __name__ == "__main__":
