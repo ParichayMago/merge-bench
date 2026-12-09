@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import tokenize
 import unittest
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest import mock
 from git_stub import HAVE_GIT, merge_file, real_run, setUpModule, tearDownModule  # noqa: F401
 
 from workbench.__main__ import FIXTURES, load_sources, main, parse_args
-from workbench.merge import MergeError, Rename, Source, accept, carry_rename, merge, resolved
+from workbench.merge import MergeError, Rename, Source, accept, carry_rename, changed_spans, decide, merge, resolved
 
 RENAME = Rename("pricing.py", "total", "subtotal", "left")
 
@@ -28,6 +29,18 @@ def names(text):
 
 def run_receipt(tree):
     proc = subprocess.run([sys.executable, "receipt.py"], cwd=tree, capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip(), proc.stderr
+
+
+def run_pricing(tree, prices='[Decimal("1.005"), Decimal("2.10")]'):
+    """Add up prices with the function an accepted pricing.py defines, whichever name it kept."""
+    code = (
+        "from decimal import Decimal\n"
+        "import pricing\n"
+        'function = getattr(pricing, "subtotal", None) or pricing.total\n'
+        f"print(function.__name__, function({prices}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=tree, capture_output=True, text=True)
     return proc.returncode, proc.stdout.strip(), proc.stderr
 
 
@@ -504,6 +517,255 @@ class Flags(unittest.TestCase):
                 self.assertEqual(list(Path(tmp).iterdir()), [])
             accept(result, tmp, result.flags)
             self.assertEqual(Path(tmp, "receipt.py").read_text(), caller)
+
+
+CONFLICT_SET = FIXTURES / "conflict"
+HEAD = "from decimal import Decimal, ROUND_HALF_UP\n\n\n"
+# What each choice for the conflict set's one conflict leaves in pricing.py, and what that prints.
+CHOSEN = {
+    "left": (
+        "def subtotal(prices):\n"
+        '    value = sum(prices, Decimal("0"))\n'
+        '    return value.quantize(Decimal("0.01"))\n',
+        "subtotal 3.10",
+    ),
+    "right": (
+        "def total(prices):\n"
+        '    total = sum(prices, Decimal("0"))\n'
+        '    return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)\n',
+        "total 3.11",
+    ),
+    "candidate": (
+        "def subtotal(prices):\n"
+        '    value = sum(prices, Decimal("0"))\n'
+        '    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)\n',
+        "subtotal 3.11",
+    ),
+}
+
+
+def conflict_set():
+    return merge(load_sources(parse_args(["--fixtures", str(CONFLICT_SET)])))
+
+
+def two_conflicts():
+    base = "a = 1\nkeep_one = 0\nkeep_two = 0\nb = 1\n"
+    return merge([Source("settings.py", base, base.replace("1", "2"), base.replace("1", "3"))])
+
+
+RATE_BASE = "def total(prices):\n    return sum(prices) * RATE\n\n\nRATE = 1\n"
+
+
+def rename_beside_a_conflict(caller="from pricing import total\n\nprint(total([1, 2]))\n"):
+    """Left renames the function; both sides change RATE, which is the only conflict."""
+    left = RATE_BASE.replace("def total", "def subtotal").replace("RATE = 1", "RATE = 2")
+    right = RATE_BASE.replace("RATE = 1", "RATE = 3")
+    return merge([Source("pricing.py", RATE_BASE, left, right), Source("receipt.py", caller, caller, caller)])
+
+
+class ConflictFixture(unittest.TestCase):
+    """The second fixture set: both branches edit the return line, so a person has to decide."""
+
+    def setUp(self):
+        self.result = conflict_set()
+        self.hunk = self.result.hunks[0]
+
+    def test_set_stands_apart_from_the_clean_one(self):
+        self.assertEqual([merged.name for merged in self.result.files], ["pricing.py"])
+        self.assertEqual(sorted(path.name for path in CONFLICT_SET.iterdir()), ["base.py", "left.py", "right.py"])
+        clean = merge(load_sources(parse_args([])))
+        self.assertTrue(clean.clean)
+        self.assertEqual(clean.hunks, [])
+        self.assertEqual([merged.name for merged in clean.files], ["pricing.py", "receipt.py"])
+
+    def test_branches_make_the_edits_asked_for(self):
+        base, left, right = (Path(CONFLICT_SET, f"{side}.py").read_text() for side in ("base", "left", "right"))
+        self.assertEqual(
+            base,
+            HEAD + 'def total(prices):\n    total = sum(prices, Decimal("0"))\n'
+            '    return total.quantize(Decimal("0.01"))\n',
+        )
+        self.assertEqual(left, HEAD + CHOSEN["left"][0])
+        self.assertEqual(right, HEAD + CHOSEN["right"][0])
+
+    def test_edits_to_the_return_line_are_one_conflict_left_undecided(self):
+        self.assertFalse(self.result.clean)
+        self.assertEqual(self.result.conflicts, 1)
+        self.assertEqual(len(self.result.hunks), 1)
+        self.assertEqual(self.result.picks, {})
+        self.assertEqual((self.hunk.left, self.hunk.right), (CHOSEN["left"][0], CHOSEN["right"][0]))
+        self.assertEqual(self.hunk.base, Path(CONFLICT_SET, "base.py").read_text()[len(HEAD) :])
+        merged = self.result.files[0].merged
+        self.assertEqual(
+            merged, HEAD + "<<<<<<< left\n" + self.hunk.left + "=======\n" + self.hunk.right + ">>>>>>> right\n"
+        )
+        self.assertEqual(self.result.files[0].spans, {self.hunk: (3, 12)})
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(MergeError, "1 conflict"):
+                accept(self.result, tmp)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_candidate_combines_both_edits_and_is_only_offered(self):
+        self.assertEqual(self.hunk.candidate, CHOSEN["candidate"][0])
+        wanted = '    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)'
+        self.assertIn(wanted, self.hunk.candidate.splitlines())
+        self.assertNotIn(wanted, self.result.files[0].merged.splitlines())
+
+    def test_each_choice_gives_its_own_file_and_its_own_sum(self):
+        for choice, (function, printed) in CHOSEN.items():
+            with self.subTest(choice):
+                result = decide(self.result, {self.hunk: choice})
+                self.assertTrue(result.clean)
+                self.assertEqual(result.picks, {self.hunk: choice})
+                self.assertEqual(result.hunks, [self.hunk])
+                self.assertEqual(result.files[0].merged, HEAD + function)
+                self.assertEqual(result.files[0].spans, {self.hunk: (3, 6)})
+                with tempfile.TemporaryDirectory() as tmp:
+                    accept(result, tmp)
+                    self.assertEqual(Path(tmp, "pricing.py").read_text(), HEAD + function)
+                    self.assertEqual(run_pricing(tmp), (0, printed, ""))
+        # Deciding does not change the merge it started from.
+        self.assertFalse(self.result.clean)
+
+    def test_choice_can_be_given_with_the_merge(self):
+        sources = load_sources(parse_args(["--fixtures", str(CONFLICT_SET)]))
+        self.assertEqual(merge(sources, {self.hunk: "right"}).files[0].merged, HEAD + CHOSEN["right"][0])
+
+    def test_lines_of_a_decided_conflict_are_marked_by_where_they_came_from(self):
+        marks = {choice: decide(self.result, {self.hunk: choice}).files[0].marks["merged"] for choice in CHOSEN}
+        self.assertEqual(marks["left"], {3: "left", 4: "left", 5: "left"})
+        self.assertEqual(marks["right"], {5: "right"})
+        self.assertEqual(marks["candidate"], {3: "left", 4: "left", 5: "mixed"})
+        self.assertEqual(set(self.result.files[0].marks["merged"].values()), {"left", "right", "conflict"})
+
+    def test_words_each_branch_changed_can_be_told_apart(self):
+        hunk = self.hunk
+
+        def words(before, after):
+            return [after[start:end] for start, end in changed_spans(before, after)]
+
+        self.assertEqual(words(hunk.base, hunk.left), ["subtotal", "value", "value"])
+        self.assertEqual(words(hunk.base, hunk.right), [", rounding=ROUND_HALF_UP"])
+        self.assertEqual(words(hunk.right, hunk.candidate), ["subtotal", "value", "value"])
+        self.assertEqual(words(hunk.left, hunk.candidate), [", rounding=ROUND_HALF_UP"])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git, to see that it cannot merge the set either")
+    def test_git_itself_cannot_merge_the_set(self):
+        paths = [str(CONFLICT_SET / f"{side}.py") for side in ("left", "base", "right")]
+        proc = real_run(["git", "merge-file", "-p", *paths], capture_output=True)
+        self.assertEqual(proc.returncode, 1)
+
+
+class Decisions(unittest.TestCase):
+    def test_every_conflict_needs_its_own_decision(self):
+        result = two_conflicts()
+        first, second = result.hunks
+        self.assertEqual((result.conflicts, first.index, second.index), (2, 0, 1))
+        self.assertEqual((first.left, first.right, first.base), ("a = 2\n", "a = 3\n", "a = 1\n"))
+        half = decide(result, {second: "right"})
+        self.assertEqual(half.conflicts, 1)
+        self.assertFalse(half.clean)
+        self.assertEqual(
+            half.files[0].merged,
+            "<<<<<<< left\na = 2\n=======\na = 3\n>>>>>>> right\nkeep_one = 0\nkeep_two = 0\nb = 3\n",
+        )
+        self.assertEqual(half.files[0].spans, {first: (0, 5), second: (7, 8)})
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(MergeError):
+                accept(half, tmp)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            done = decide(half, {**half.picks, first: "left"})
+            self.assertTrue(done.clean)
+            accept(done, tmp)
+            self.assertEqual(Path(tmp, "settings.py").read_text(), "a = 2\nkeep_one = 0\nkeep_two = 0\nb = 3\n")
+
+    def test_no_candidate_when_both_sides_change_the_same_words(self):
+        result = conflicting()
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.right), ("    return sum(prices, 0)\n", "    return sum(prices, 1)\n"))
+        self.assertIsNone(hunk.candidate)
+        with self.assertRaisesRegex(MergeError, "no merged candidate"):
+            decide(result, {hunk: "candidate"})
+        self.assertTrue(decide(result, {hunk: "left"}).clean)
+
+    def test_candidate_that_would_not_parse_is_not_offered(self):
+        # Word by word these combine into "a "b", which neither branch wrote and Python cannot read.
+        result = merge([Source("s.py", "s = 'a b'\n", 's = "a b"\n', "s = 'a \"b'\n")])
+        self.assertEqual(result.conflicts, 1)
+        self.assertIsNone(result.hunks[0].candidate)
+        # Text that is not Python to begin with is combined as it stands.
+        prose = merge([Source("notes.txt", "one two three.\n", "One two three.\n", "one two four.\n")])
+        self.assertEqual(prose.hunks[0].candidate, "One two four.\n")
+
+    def test_words_side_by_side_combine_and_the_same_word_does_not(self):
+        beside = merge([Source("a.py", "x = f(a, b)\n", "x = g(a, b)\n", "x = f(a, c)\n")])
+        self.assertEqual(beside.hunks[0].candidate, "x = g(a, c)\n")
+        same = merge([Source("a.py", "x = f(a, b)\n", "x = g(a, b)\n", "x = h(a, b)\n")])
+        self.assertIsNone(same.hunks[0].candidate)
+
+    def test_long_conflict_is_combined_line_by_line_without_a_long_wait(self):
+        base = "".join(f"value_{n} = compute(argument_one, argument_two, {n})\n" for n in range(300))
+        left, right = base.replace("argument_one", "first"), base.replace("argument_two", "second")
+        started = time.monotonic()
+        result = merge([Source("big.py", base, left, right)])
+        self.assertEqual(len(result.hunks), 1)
+        self.assertEqual(result.hunks[0].candidate, left.replace("argument_two", "second"))
+        self.assertEqual(len(changed_spans(base, result.hunks[0].candidate)), 600)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_decisions_must_be_about_this_merge(self):
+        result = two_conflicts()
+        first = result.hunks[0]
+        with self.assertRaises(MergeError):
+            decide(result, {first: "base"})
+        with self.assertRaises(MergeError):
+            decide(result, {conflicting().hunks[0]: "left"})
+
+    def test_rename_is_carried_once_its_file_is_decided(self):
+        result = rename_beside_a_conflict()
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.right), ("RATE = 2\n", "RATE = 3\n"))
+        self.assertEqual([(rename.old, rename.new) for rename in result.renames], [("total", "subtotal")])
+        self.assertEqual(result.carried, [])
+        self.assertEqual(result.files[1].merged, result.files[1].source.base)
+        for choice, printed in (("left", "6"), ("right", "9")):
+            with self.subTest(choice):
+                decided = decide(result, {hunk: choice})
+                self.assertEqual([(carried.name, carried.places) for carried in decided.carried], [("receipt.py", 2)])
+                self.assertEqual(decided.files[1].merged, "from pricing import subtotal\n\nprint(subtotal([1, 2]))\n")
+                with tempfile.TemporaryDirectory() as tmp:
+                    accept(decided, tmp)
+                    self.assertEqual(run_receipt(tmp), (0, printed, ""))
+
+    def test_lines_that_look_like_markers_are_kept_as_code(self):
+        notes = 'NOTES = """\n<<<<<<< left\n||||||| base\n=======\n>>>>>>> right\n"""\n'
+        result = merge([Source("a.py", notes + "x = 1\n", notes + "x = 2\n", notes + "x = 3\n")])
+        self.assertEqual(result.conflicts, 1)
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.base, hunk.right), ("x = 2\n", "x = 1\n", "x = 3\n"))
+        self.assertEqual(decide(result, {hunk: "right"}).files[0].merged, notes + "x = 3\n")
+
+    def test_file_that_ends_without_a_newline_keeps_ending_that_way(self):
+        result = merge([Source("a.txt", "a\nb", "a\nL", "a\nR\n")])
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.base, hunk.right), ("L", "b", "R\n"))
+        self.assertEqual(result.files[0].merged, "a\n<<<<<<< left\nL\n=======\nR\n>>>>>>> right\n")
+        self.assertEqual(decide(result, {hunk: "left"}).files[0].merged, "a\nL")
+        self.assertEqual(decide(result, {hunk: "right"}).files[0].merged, "a\nR\n")
+
+    def test_windows_line_endings_survive_a_decision(self):
+        result = merge([Source("a.txt", "a\r\nb\r\nc\r\n", "a\r\nL\r\nc\r\n", "a\r\nR\r\nc\r\n")])
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.right), ("L\r\n", "R\r\n"))
+        self.assertEqual(decide(result, {hunk: "left"}).files[0].merged, "a\r\nL\r\nc\r\n")
+        self.assertIn("<<<<<<< left\r\n", result.files[0].merged)
+
+    def test_side_that_deletes_the_lines_can_be_taken(self):
+        result = merge([Source("a.txt", "a\nb\nc\n", "a\nc\n", "a\nR\nc\n")])
+        hunk = result.hunks[0]
+        self.assertEqual((hunk.left, hunk.right), ("", "R\n"))
+        self.assertEqual(decide(result, {hunk: "left"}).files[0].merged, "a\nc\n")
+        self.assertEqual(result.files[0].merged, "a\n<<<<<<< left\n=======\nR\n>>>>>>> right\nc\n")
 
 
 def conflicting():

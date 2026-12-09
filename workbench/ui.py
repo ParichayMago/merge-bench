@@ -10,19 +10,28 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .merge import Flag, Merge, MergeError, accept, shown_path  # noqa: E402
+from .merge import Flag, Hunk, Merge, MergeError, accept, changed_spans, decide, resolved, shown_path  # noqa: E402
 from .rename import source_lines  # noqa: E402
 
 MARGIN = 10
+CONFLICTS_HEIGHT = 320  # the conflicts scroll once they are taller than this, or than a share of the screen
 FOCUS = "focus"
 NUMBER = "number"
 PANES = (("left", "Left branch"), ("right", "Right branch"), ("merged", "Merged result"))
+# The versions of a conflict, in the order of the panes above them:
+# (choice, title, button, as told in a sentence, as counted in the status line).
+VERSIONS = (
+    ("left", "Left branch", "Take _left", "the left branch's version", "left"),
+    ("right", "Right branch", "Take _right", "the right branch's version", "right"),
+    ("candidate", "Merged candidate", "Take _candidate", "the merged candidate", "merged candidate"),
+)
 
 # Mark kind -> (colour, legend text). Tints are translucent so they read on light and dark themes.
 KINDS = {
     "left": ("#3584e4", "left edit"),
     "right": ("#e5a50a", "right edit"),
     "both": ("#9141ac", "same edit on both"),
+    "mixed": ("#00a3a3", "both edits combined"),
     "carried": ("#2ec27e", "carried rename"),
     "check": ("#ff7800", "left for you to check"),
     "conflict": ("#e01b24", "conflict"),
@@ -55,6 +64,25 @@ def _join(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'s' if number != 1 else ''}"
+
+
+CSS = b"""
+.version { border: 2px solid transparent; padding: 4px 6px 6px 6px; }
+.version.taken { border-color: @theme_selected_bg_color; }
+"""
+
+
+def _style() -> None:
+    screen = Gdk.Screen.get_default()
+    if screen is not None and not getattr(_style, "done", False):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        _style.done = True
+
+
 class Workbench(Gtk.Window):
     def __init__(self, result: Merge, out_dir: str | Path):
         super().__init__(title="Merge workbench")
@@ -62,6 +90,8 @@ class Workbench(Gtk.Window):
         self.out_dir = Path(out_dir)
         self.views: dict[str, Gtk.TextView] = {}
         self.scrollers: dict[str, Gtk.ScrolledWindow] = {}
+        self.picks: dict[Hunk, str] = dict(result.picks)  # the version taken for each decided conflict
+        self.cards: dict[Hunk, Gtk.Box] = {}
         self.pending = list(result.flags)  # flags nobody has decided yet
         self.kept: list[Flag] = []  # flags read and left as written
         self.renamed: list[Flag] = []  # flags rewritten to the new name by hand
@@ -70,6 +100,7 @@ class Workbench(Gtk.Window):
         self._rows: dict[str, tuple[int, int]] = {}  # file -> (buffer line of its line 1, width of the number)
         # What tints each line of the merged pane; renaming a flag by hand adds to it.
         self._kinds = {merged.name: dict(merged.marks["merged"]) for merged in result.files}
+        _style()
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)
@@ -79,9 +110,15 @@ class Workbench(Gtk.Window):
             panes.pack_start(self._pane(side, title), True, True, 0)
         root.pack_start(panes, True, True, 0)
         root.pack_start(Gtk.Separator(), False, False, 0)
+        # Conflicts to decide, then flagged occurrences to check; each only when there are some.
+        self.panels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.pack_start(self.panels, False, False, 0)
+        if result.hunks:
+            self.panels.pack_start(self._conflicts(), False, False, 0)
         if result.flags:
-            root.pack_start(self._flags(), False, False, 0)
+            self.panels.pack_start(self._flags(), False, False, 0)
         root.pack_start(self._footer(), False, False, 0)
+        self._show_picks()
         self._refresh()
         self._size_to_monitor()
 
@@ -102,6 +139,15 @@ class Workbench(Gtk.Window):
             height += 40 + 43 * min(len(self.pending), 4)
         display = Gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0) if display else None
+        if self.cards:
+            # Room for every version of every conflict, up to a share of the screen; past that they scroll.
+            limit = max(CONFLICTS_HEIGHT, int(monitor.get_workarea().height * 0.4)) if monitor else CONFLICTS_HEIGHT
+            self.conflict_scroller.set_max_content_height(limit)
+            cards = 0
+            for hunk in self.cards:
+                lines = max(len(source_lines(text or "")) for text in (hunk.left, hunk.right, hunk.candidate))
+                cards += int(lines * self._line_height) + 84
+            height += min(limit, cards) + 40
         if monitor:
             area = monitor.get_workarea()
             width = min(width, int(area.width * 0.92))
@@ -124,11 +170,14 @@ class Workbench(Gtk.Window):
         view.set_bottom_margin(10)
         sample = view.create_pango_layout("0" * 40).get_pixel_size()
         self._char_width, self._line_height = sample[0] / 40, sample[1]
+        self._tags(view.get_buffer())
         self._fill(view.get_buffer(), side)
         view.connect("copy-clipboard", self._on_copy)
 
         scroller = Gtk.ScrolledWindow()
-        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        # Lines wrap at whatever width the pane is given; the text must not set that width itself,
+        # or new text in a pane could push the window wider.
+        scroller.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.AUTOMATIC)
         scroller.set_overlay_scrolling(False)
         scroller.add(view)
 
@@ -140,14 +189,19 @@ class Workbench(Gtk.Window):
         self.scrollers[side] = scroller
         return box
 
-    def _fill(self, buffer: Gtk.TextBuffer, side: str) -> None:
+    def _tags(self, buffer: Gtk.TextBuffer) -> None:
         buffer.create_tag("file", weight=Pango.Weight.BOLD, pixels_above_lines=4, pixels_below_lines=4)
         buffer.create_tag("note", foreground_rgba=_rgba("#888888", 1.0))
         buffer.create_tag(NUMBER, foreground_rgba=_rgba("#888888", 1.0))
         for kind, (colour, _) in KINDS.items():
             buffer.create_tag(kind, paragraph_background_rgba=_rgba(colour, 0.25))
         buffer.create_tag(FOCUS, background_rgba=_rgba(KINDS["check"][0], 0.85), weight=Pango.Weight.BOLD)
+        # The words an edit changed, in the versions of a conflict.
+        for side in ("left", "right"):
+            buffer.create_tag(f"word-{side}", background_rgba=_rgba(KINDS[side][0], 0.35))
 
+    def _fill(self, buffer: Gtk.TextBuffer, side: str) -> None:
+        texts = resolved(self.result, self.renamed) if side == "merged" else {}
         end = buffer.get_end_iter
         for number, merged in enumerate(self.result.files):
             src = merged.source
@@ -155,8 +209,8 @@ class Workbench(Gtk.Window):
                 buffer.insert(end(), "\n")
             buffer.insert_with_tags_by_name(end(), src.name, "file")
             buffer.insert_with_tags_by_name(end(), self._note(merged, side) + "\n", "file", "note")
-            text = merged.merged if side == "merged" else getattr(src, side)
-            marks = merged.marks[side]
+            text = texts[src.name] if side == "merged" else getattr(src, side)
+            marks = self._kinds[src.name] if side == "merged" else merged.marks[side]
             lines = source_lines(text)
             digits = len(str(len(lines)))
             flagged = set()
@@ -187,7 +241,7 @@ class Workbench(Gtk.Window):
         src = merged.source
         if side == "merged":
             if merged.conflicts:
-                return f"  {merged.conflicts} conflict(s)"
+                return f"  {_count(merged.conflicts, 'conflict')} to decide"
             kinds = list(self._kinds[src.name].values())
             counts = [f"{kinds.count(kind)} {text}" for kind, (_, text) in KINDS.items() if kind in kinds]
             return "  " + " · ".join(counts) if counts else "  unchanged"
@@ -197,6 +251,217 @@ class Workbench(Gtk.Window):
         if getattr(src, side) == src.base:
             parts.append("unchanged")
         return "  " + " · ".join(parts) if parts else ""
+
+    def _conflicts(self) -> Gtk.Widget:
+        """Every conflict as one decision: its versions side by side, each with a button to take it."""
+        heading = Gtk.Label(xalign=0)
+        heading.set_markup(
+            "<b>Conflicts</b>  Both branches changed these lines, so nothing is chosen for you. "
+            "Take one version of each; the others stay here to reread, and you can change your mind."
+        )
+        heading.set_ellipsize(Pango.EllipsizeMode.END)
+        heading.set_margin_start(10)
+        heading.set_margin_top(8)
+        heading.set_margin_bottom(4)
+
+        cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for hunk in self.result.hunks:
+            self.cards[hunk] = self._card(hunk)
+            cards.pack_start(self.cards[hunk], False, False, 0)
+
+        # The versions of a conflict scroll together, so their lines stay beside each other.
+        self.conflict_scroller = Gtk.ScrolledWindow()
+        self.conflict_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.conflict_scroller.set_overlay_scrolling(False)
+        self.conflict_scroller.set_propagate_natural_height(True)
+        self.conflict_scroller.set_max_content_height(CONFLICTS_HEIGHT)
+        self.conflict_scroller.add(cards)
+
+        self.conflict_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.conflict_panel.pack_start(heading, False, False, 0)
+        self.conflict_panel.pack_start(self.conflict_scroller, False, False, 0)
+        self.conflict_panel.pack_start(Gtk.Separator(), False, False, 0)
+        return self.conflict_panel
+
+    def _card(self, hunk: Hunk) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.hunk = hunk
+        card.title = Gtk.Label(xalign=0)
+        card.title.set_ellipsize(Pango.EllipsizeMode.END)
+        card.title.set_margin_start(10)
+        card.title.set_margin_bottom(2)
+        card.pack_start(card.title, False, False, 0)
+
+        # The same three columns as the panes, so each version sits under the pane it belongs to.
+        columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=1, homogeneous=True)
+        card.versions = {}
+        for choice, title, take, _, _ in VERSIONS:
+            card.versions[choice] = self._version(hunk, choice, title, take)
+            columns.pack_start(card.versions[choice], True, True, 0)
+        card.pack_start(columns, False, False, 0)
+        return card
+
+    def _version(self, hunk: Hunk, choice: str, title: str, take: str) -> Gtk.Box:
+        """One version of a conflict: what it is, its lines, and the button that takes it."""
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        column.get_style_context().add_class("version")
+        column.title = title
+        column.heading = Gtk.Label(xalign=0)
+        column.heading.set_ellipsize(Pango.EllipsizeMode.END)
+        # The button sits beside the title, where it stays in reach however long the version is.
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        head.pack_start(column.heading, True, True, 0)
+        column.pack_start(head, False, False, 0)
+
+        text = getattr(hunk, choice)
+        column.view = column.take = column.take_label = None
+        if text is None:
+            missing = Gtk.Label(xalign=0, yalign=0)
+            missing.set_text(
+                "Both branches changed the same words here, so their edits cannot be combined for you. "
+                "Take one branch's version."
+            )
+            missing.set_line_wrap(True)
+            missing.set_max_width_chars(40)
+            column.pack_start(missing, True, True, 0)
+            return column
+
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
+        view.set_name(f"{choice}-version")
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_left_margin(MARGIN)
+        view.set_right_margin(MARGIN)
+        view.set_top_margin(4)
+        view.set_bottom_margin(4)
+        buffer = view.get_buffer()
+        self._tags(buffer)
+        shown = text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith(("\r", "\n")) else text
+        for line in source_lines(shown, keepends=True):
+            buffer.insert_with_tags_by_name(buffer.get_end_iter(), line, self._hang(buffer, 0, line))
+        if not text:
+            buffer.insert_with_tags_by_name(buffer.get_end_iter(), "(removes these lines)", "note")
+        # Tint the words each branch's edit put there, so the versions can be told apart at a glance.
+        words = {
+            "left": {"left": changed_spans(hunk.base, text)},
+            "right": {"right": changed_spans(hunk.base, text)},
+            "candidate": {"left": changed_spans(hunk.right, text), "right": changed_spans(hunk.left, text)},
+        }[choice]
+        for side, spans in words.items():
+            for span in spans:
+                start, end = (buffer.get_iter_at_offset(min(offset, len(shown))) for offset in span)
+                buffer.apply_tag_by_name(f"word-{side}", start, end)
+        column.view = view
+        # As wide as its column, and kept as tall as its lines come to once they wrap at that
+        # width, so a version is never cut short; a text view does not ask for that height itself.
+        frame = Gtk.ScrolledWindow()
+        frame.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.EXTERNAL)
+        frame.add(view)
+        # A first guess, for before the view has a width to wrap at.
+        rows = buffer.get_line_count()
+        frame.set_min_content_height(int(rows * self._line_height) + view.get_top_margin() + view.get_bottom_margin())
+        view.connect("size-allocate", self._on_version_width, frame)
+        column.pack_start(frame, True, True, 0)
+
+        column.take = Gtk.Button.new_with_mnemonic(take)
+        column.take_label = take
+        column.take.set_name(f"take-{choice}")
+        column.take.connect("clicked", lambda _button: self.take(hunk, choice))
+        column.take.connect("mnemonic-activate", self._on_take_shortcut, hunk, choice)
+        head.pack_end(column.take, False, False, 0)
+        return column
+
+    def _on_version_width(self, view: Gtk.TextView, allocation: Gdk.Rectangle, frame: Gtk.ScrolledWindow) -> None:
+        if getattr(view, "fitted_width", None) != allocation.width:
+            view.fitted_width = allocation.width
+            # Measured once the view has wrapped its lines again, which it does before idle time.
+            GLib.idle_add(self._fit_version, view, frame)
+
+    def _fit_version(self, view: Gtk.TextView, frame: Gtk.ScrolledWindow) -> bool:
+        if view.get_realized():
+            top, height = view.get_line_yrange(view.get_buffer().get_end_iter())
+            wanted = top + height + view.get_top_margin() + view.get_bottom_margin()
+            if frame.get_min_content_height() != wanted:
+                frame.set_min_content_height(wanted)
+        return GLib.SOURCE_REMOVE
+
+    def _on_take_shortcut(self, _button: Gtk.Button, cycling: bool, hunk: Hunk, choice: str) -> bool:
+        if cycling:
+            return False  # several conflicts share the shortcut: GTK moves between their buttons
+        # GTK would hold the press a quarter of a second before it counted as a click, and drop
+        # an Alt+A typed in that time. Taking the version at once lets Accept follow straight away.
+        self.take(hunk, choice)
+        return True
+
+    def take(self, hunk: Hunk, choice: str) -> None:
+        """Decide a conflict, or change the decision; the merged result is rebuilt from the picks."""
+        if self.accepted or self.picks.get(hunk) == choice:
+            return
+        try:
+            result = decide(self.result, {**self.picks, hunk: choice})
+        except MergeError as error:
+            self._set_status(f"Could not take that version: {error}")
+            return
+        self.result = result
+        self.picks = dict(result.picks)
+        # Decisions about flags stand for the occurrences that are still flagged the same way.
+        self.kept = [flag for flag in self.kept if flag in result.flags]
+        self.renamed = [flag for flag in self.renamed if flag in result.flags]
+        self.pending = [flag for flag in result.flags if flag not in self.kept and flag not in self.renamed]
+        self._kinds = {merged.name: dict(merged.marks["merged"]) for merged in result.files}
+        for flag in self.renamed:
+            self._kinds[flag.name][flag.line - 1] = "carried"
+
+        self.focused = None
+        buffer = self.views["merged"].get_buffer()
+        buffer.set_text("")
+        self._fill(buffer, "merged")
+        self._show_flags()
+        self._show_picks()
+        self._show_legend()
+        self._refresh()
+        merged = next(merged for merged in result.files if merged.name == hunk.name)
+        self._scroll_to(buffer.get_iter_at_line(self._rows[hunk.name][0] + merged.spans[hunk][0]))
+
+    def _show_picks(self) -> None:
+        """Bring every conflict's heading, outline and buttons in line with what has been taken."""
+        told = {choice: text for choice, _, _, text, _ in VERSIONS}
+        lines = {hunk: merged.spans[hunk][0] + 1 for merged in self.result.files for hunk in merged.hunks}
+        for number, (hunk, card) in enumerate(self.cards.items(), 1):
+            taken = self.picks.get(hunk)
+            where = f"{GLib.markup_escape_text(hunk.name)} line {lines[hunk]}"
+            if taken:
+                state = f"taking {told[taken]}; the rest stays here to reread"
+            else:
+                state = f'<span foreground="{KINDS["conflict"][0]}">undecided</span>'
+            card.title.set_markup(f"<b>Conflict {number} of {len(self.cards)}</b>  {where}  ·  {state}")
+            for choice, column in card.versions.items():
+                style = column.get_style_context()
+                if choice == taken:
+                    style.add_class("taken")
+                    column.heading.set_markup(f"<b>{column.title}</b>  ✓ taken")
+                else:
+                    style.remove_class("taken")
+                    column.heading.set_markup(f"<b>{column.title}</b>" + ("  not taken" if taken else ""))
+                if column.take is not None:
+                    column.take.set_label("✓ Taken" if choice == taken else column.take_label)
+                    column.take.set_sensitive(choice != taken and not self.accepted)
+
+    def _show_flags(self) -> None:
+        """List the flags of the merge as it now stands; taking a version can add or drop some."""
+        if not hasattr(self, "flag_list"):
+            if not self.result.flags:
+                return
+            self.panels.pack_start(self._flags(), False, False, 0)
+        else:
+            for row in self.flag_list.get_children():
+                self.flag_list.remove(row)
+            for flag in self.pending:
+                self.flag_list.add(self._flag_row(flag))
+        self.flag_panel.set_no_show_all(not self.pending)
+        if self.pending:
+            self.flag_panel.show_all()
+        else:
+            self.flag_panel.hide()
 
     def _flags(self) -> Gtk.Widget:
         """The occurrences the rename left alone, each to be looked at and decided."""
@@ -365,14 +630,9 @@ class Workbench(Gtk.Window):
         self.status.set_ellipsize(Pango.EllipsizeMode.END)
         bar.pack_start(self.status, True, True, 0)
 
-        used = {kind for merged in self.result.files for marks in merged.marks.values() for kind in marks.values()}
-        if self.result.flags:
-            used.update(("check", "carried"))
-        for kind, (colour, text) in KINDS.items():
-            if kind in used:
-                legend = Gtk.Label()
-                legend.set_markup(f'<span foreground="{colour}">■</span> {text}')
-                bar.pack_start(legend, False, False, 0)
+        self.legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        bar.pack_start(self.legend, False, False, 0)
+        self._show_legend()
 
         self.accept_button = Gtk.Button.new_with_mnemonic("_Accept merge")
         self.accept_button.set_name("accept")
@@ -381,8 +641,25 @@ class Workbench(Gtk.Window):
         bar.pack_end(self.accept_button, False, False, 0)
         return bar
 
+    def _show_legend(self) -> None:
+        for entry in self.legend.get_children():
+            self.legend.remove(entry)
+        used = {kind for merged in self.result.files for marks in merged.marks.values() for kind in marks.values()}
+        if self.result.flags:
+            used.update(("check", "carried"))
+        for kind, (colour, text) in KINDS.items():
+            if kind in used:
+                entry = Gtk.Label()
+                entry.set_markup(f'<span foreground="{colour}">■</span> {text}')
+                self.legend.pack_start(entry, False, False, 0)
+        self.legend.show_all()
+
     def _decisions(self) -> str:
         counts = []
+        taken = list(self.picks.values())
+        for choice, _, _, _, short in VERSIONS:
+            if choice in taken:
+                counts.append(f"{short} taken for {_count(taken.count(choice), 'conflict')}")
         if self.renamed:
             counts.append(f"{len(self.renamed)} renamed")
         if self.kept:
@@ -391,21 +668,24 @@ class Workbench(Gtk.Window):
 
     def _summary(self) -> str:
         result = self.result
-        if not result.clean:
-            return f"{result.conflicts} conflict(s) to resolve before this merge can be accepted."
         decisions = self._decisions()
-        parts = []
+        waiting = []
+        if result.conflicts:
+            waiting.append(f"{_count(result.conflicts, 'conflict')} to decide")
         if self.pending:
-            count = len(self.pending)
+            waiting.append(f"{_count(len(self.pending), 'flagged place')} to check")
+        parts = []
+        if waiting:
             so_far = f" ({decisions} so far)" if decisions else ""
-            parts.append(f"{count} flagged place{'s' if count != 1 else ''} to check before you can accept{so_far}.")
+            parts.append(f"{' and '.join(waiting)} before you can accept{so_far}.")
         elif decisions:
-            parts.append(f"{decisions}.")
-        parts.append("Both sides merge cleanly.")
+            parts.append(f"{decisions[0].upper()}{decisions[1:]}.")
+        if not result.hunks:
+            parts.append("Both sides merge cleanly.")
         for rename in result.renames:
             carried = [c for c in result.carried if c.rename == rename]
             if carried:
-                where = _join([f"{c.name} ({c.places} place{'s' if c.places != 1 else ''})" for c in carried])
+                where = _join([f"{c.name} ({_count(c.places, 'place')})" for c in carried])
                 parts.append(f"Rename {rename.old} → {rename.new} carried into {where}.")
         return " ".join(parts)
 
@@ -427,6 +707,7 @@ class Workbench(Gtk.Window):
         self.accepted = True
         self.accept_button.set_sensitive(False)
         self.accept_button.set_label("Accepted")
+        self._show_picks()
         decisions = self._decisions()
         how = f"Accepted with {decisions}." if decisions else "Accepted."
         self._set_status(f"{how} Wrote " + _join([shown_path(path) for path in written]) + ".")

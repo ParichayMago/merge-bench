@@ -48,8 +48,26 @@ def _shared(base: list[bytes], left: list[bytes], right: list[bytes]):
     yield len(base), len(base), len(left), len(right)
 
 
-def merge_file(left: bytes, base: bytes, right: bytes, labels=("left", "base", "right")) -> tuple[bytes, int]:
-    """Three-way merge of whole files; returns the text and the number of conflicts."""
+def _crlf(lines: list[bytes], index: int) -> int:
+    """Whether a line ends in CR LF, as git judges it: 1, 0, or -1 when there is no ending to go by."""
+    if index < len(lines) - 1:
+        return int(lines[index].endswith(b"\r\n"))
+    if not lines:
+        return -1
+    if lines[index].endswith(b"\n"):
+        return int(lines[index].endswith(b"\r\n"))
+    if not index:
+        return -1
+    return int(lines[index - 1].endswith(b"\r\n"))
+
+
+def merge_file(
+    left: bytes, base: bytes, right: bytes, labels=("left", "base", "right"), diff3=False, marker_size=7
+) -> tuple[bytes, int]:
+    """Three-way merge of whole files; returns the text and the number of conflicts.
+
+    With diff3 each conflict also shows the base lines, between the two sides, as git --diff3 does.
+    """
     left, base, right = (_LINE.findall(text) for text in (left, base, right))
     merged: list[bytes] = []
     conflicts = 0
@@ -62,8 +80,20 @@ def merge_file(left: bytes, base: bytes, right: bytes, labels=("left", "base", "
             merged += theirs
         else:
             conflicts += 1
-            merged += [b"<<<<<<< %s\n" % labels[0].encode(), *ours, b"=======\n", *theirs]
-            merged += [b">>>>>>> %s\n" % labels[2].encode()]
+            # Like git, write the markers with the line ending of the lines before the conflict,
+            # and end each side with one even where its file stops without.
+            crlf = _crlf(left, at_left - 1 if at_left else 0)
+            crlf = crlf and _crlf(right, at_right - 1 if at_right else 0)
+            crlf = crlf and _crlf(base, 0)
+            eol = b"\r\n" if crlf > 0 else b"\n"
+            ours, was, theirs = (
+                [*side[:-1], side[-1] + eol] if side and not side[-1].endswith(b"\n") else side
+                for side in (ours, was, theirs)
+            )
+            opening, middle, closing = (
+                mark * marker_size + b" " + label.encode() + eol for mark, label in zip((b"<", b"|", b">"), labels)
+            )
+            merged += [opening, *ours, *([middle, *was] if diff3 else []), b"=" * marker_size + eol, *theirs, closing]
         merged += base[start:end]
         at_base, at_left, at_right = end, in_left + end - start, in_right + end - start
     return b"".join(merged), conflicts
@@ -74,17 +104,22 @@ def _run(command, *args, **kwargs):
         return real_run(command, *args, **kwargs)
     options, paths = list(command[2:]), []
     labels = []
+    style = {}
     while options:
         option = options.pop(0)
         if option == "-L":
             labels.append(options.pop(0))
+        elif option == "--diff3":
+            style["diff3"] = True
+        elif option.startswith("--marker-size="):
+            style["marker_size"] = int(option.partition("=")[2])
         elif option != "-p":
             paths.append(option)
     texts = []
     for path in paths:
         with open(path, "rb") as handle:
             texts.append(handle.read())
-    merged, conflicts = merge_file(*texts, labels=labels or ("left", "base", "right"))
+    merged, conflicts = merge_file(*texts, labels=labels or ("left", "base", "right"), **style)
     if not HAVE_GIT:
         return subprocess.CompletedProcess(command, min(conflicts, 127), merged, b"")
     result = real_run(command, *args, **kwargs)

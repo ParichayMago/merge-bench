@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
 import os
+import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 
 from .rename import Rename, carry_rename, defines_only_new, find_renames, source_lines
+
+
+CHOICES = ("left", "right", "candidate")
+
+_TOKEN = re.compile(r"\w+|\r\n|[\r\n]|[^\S\r\n]+|[^\w\s]")
+_MARKER_RUN = re.compile(r"<+|\|+|=+|>+")
 
 
 class MergeError(Exception):
@@ -48,13 +57,35 @@ class Flag:
     renameable: bool  # whether those columns hold just the old name
 
 
+@dataclass(frozen=True)
+class Hunk:
+    """A stretch the two sides changed differently, for a person to settle as one decision."""
+
+    name: str
+    index: int  # which of the file's conflicts this is, from 0
+    base: str
+    left: str
+    right: str
+    candidate: str | None  # both edits combined word by word; None when they change the same words
+
+    def text(self, choice: str) -> str:
+        if choice not in CHOICES:
+            raise MergeError(f"{choice!r} is not one of {', '.join(CHOICES)}")
+        text = getattr(self, choice)
+        if text is None:
+            raise MergeError(f"conflict {self.index + 1} in {self.name} has no merged candidate to take")
+        return text
+
+
 @dataclass
 class MergedFile:
     source: Source
     merged: str
-    conflicts: int
-    # Line index -> what put the line there: "left", "right", "both", "carried", "conflict".
+    conflicts: int  # conflicts nobody has decided yet; those show as conflict markers in `merged`
+    # Line index -> what put the line there: "left", "right", "both", "mixed", "carried", "conflict".
     marks: dict[str, dict[int, str]]
+    hunks: list[Hunk] = field(default_factory=list)  # every conflict of the file, decided or not
+    spans: dict[Hunk, tuple[int, int]] = field(default_factory=dict)  # the lines of `merged` each one fills
 
     @property
     def name(self) -> str:
@@ -67,6 +98,14 @@ class Merge:
     renames: list[Rename]
     carried: list[Carried]
     flags: list[Flag]
+    picks: dict[Hunk, str] = field(default_factory=dict)  # the version taken for each decided conflict
+    sources: list[Source] = field(default_factory=list)
+    # Each file as git merged it: runs of merged lines with the conflicts between them.
+    parts: dict[str, list[list[str] | Hunk]] = field(default_factory=dict)
+
+    @property
+    def hunks(self) -> list[Hunk]:
+        return [hunk for merged in self.files for hunk in merged.hunks]
 
     @property
     def conflicts(self) -> int:
@@ -88,11 +127,37 @@ def read_text(path: str | Path) -> str:
         return handle.read()
 
 
-def merge(sources: list[Source]) -> Merge:
+def merge(sources: list[Source], picks: Mapping[Hunk, str] | None = None) -> Merge:
+    """Merge the files, taking for each conflict in `picks` the version chosen for it."""
+    return _assemble(list(sources), {src.name: _merge_parts(src) for src in sources}, dict(picks or {}))
+
+
+def decide(result: Merge, picks: Mapping[Hunk, str]) -> Merge:
+    """The same merge with exactly these conflicts decided, each as "left", "right" or "candidate"."""
+    return _assemble(result.sources, result.parts, dict(picks))
+
+
+def _assemble(sources: list[Source], parts: dict[str, list[list[str] | Hunk]], picks: dict[Hunk, str]) -> Merge:
+    known = {part for file_parts in parts.values() for part in file_parts if isinstance(part, Hunk)}
+    for hunk in picks:
+        if hunk not in known:
+            raise MergeError(f"conflict {hunk.index + 1} in {hunk.name} is not a conflict of this merge")
+
     texts = {}
     conflicts = {}
+    spans: dict[str, dict[Hunk, tuple[int, int]]] = {}
     for src in sources:
-        texts[src.name], conflicts[src.name] = _merge_text(src)
+        lines: list[str] = []
+        spans[src.name] = {}
+        for part in parts[src.name]:
+            if isinstance(part, Hunk):
+                block = source_lines(part.text(picks[part]), keepends=True) if part in picks else _markers(part)
+                spans[src.name][part] = (len(lines), len(lines) + len(block))
+                lines += block
+            else:
+                lines += part
+        texts[src.name] = "".join(lines)
+        conflicts[src.name] = sum(1 for hunk in spans[src.name] if hunk not in picks)
 
     renames = [
         rename
@@ -117,9 +182,16 @@ def merge(sources: list[Source]) -> Merge:
 
     files = []
     for src in sources:
-        marks = _marks(src, texts[src.name], carried_lines[src.name])
-        files.append(MergedFile(src, texts[src.name], conflicts[src.name], marks))
-    return Merge(files, renames, carried, flags)
+        taken = {
+            index: picks[hunk]
+            for hunk, (start, end) in spans[src.name].items()
+            if hunk in picks
+            for index in range(start, end)
+        }
+        marks = _marks(src, texts[src.name], carried_lines[src.name], taken)
+        hunks = list(spans[src.name])
+        files.append(MergedFile(src, texts[src.name], conflicts[src.name], marks, hunks, spans[src.name]))
+    return Merge(files, renames, carried, flags, picks, sources, parts)
 
 
 def resolved(result: Merge, renamed: Iterable[Flag] = ()) -> dict[str, str]:
@@ -145,7 +217,7 @@ def accept(
     written, `renamed` the ones they had rewritten to the new name.
     """
     if not result.clean:
-        raise MergeError(f"{result.conflicts} conflict(s) left to resolve")
+        raise MergeError(f"{result.conflicts} conflict(s) left to decide")
     kept, renamed = set(kept), set(renamed)
     if kept & renamed:
         raise MergeError("a flagged place cannot be both kept and renamed")
@@ -167,13 +239,16 @@ def accept(
     return [path for path, _ in targets]
 
 
-def _merge_text(src: Source) -> tuple[str, int]:
+def _merge_file(left: str, base: str, right: str, marker_size: int) -> tuple[str, int]:
+    """What `git merge-file` makes of three versions: the text, and how many conflicts are in it."""
     with tempfile.TemporaryDirectory() as tmp:
         paths = {}
-        for version in ("left", "base", "right"):
+        for version, text in (("left", left), ("base", base), ("right", right)):
             paths[version] = Path(tmp, version)
-            paths[version].write_bytes(getattr(src, version).encode("utf-8"))
-        command = ["git", "merge-file", "-p", "-L", "left", "-L", "base", "-L", "right"]
+            paths[version].write_bytes(text.encode("utf-8"))
+        # --diff3 puts the base lines of each conflict between the two sides.
+        command = ["git", "merge-file", "-p", "--diff3", f"--marker-size={marker_size}"]
+        command += ["-L", "left", "-L", "base", "-L", "right"]
         try:
             proc = subprocess.run(
                 command + [str(paths[v]) for v in ("left", "base", "right")],
@@ -187,6 +262,178 @@ def _merge_text(src: Source) -> tuple[str, int]:
     return proc.stdout.decode("utf-8"), proc.returncode
 
 
+def _merge_parts(src: Source) -> list[list[str] | Hunk]:
+    """One file as git merges it: runs of merged lines, with the conflicts between them."""
+    versions = {"left": src.left, "base": src.base, "right": src.right}
+    # Markers longer than any run of marker characters that starts a line cannot be mistaken for code.
+    runs = (_MARKER_RUN.match(line) for text in versions.values() for line in source_lines(text))
+    size = 1 + max([6, *(len(run.group()) for run in runs if run)])
+    output, count = _merge_file(src.left, src.base, src.right, size)
+
+    opening, middle, divider, closing = "<" * size + " left", "|" * size + " base", "=" * size, ">" * size + " right"
+    found: list[list[str] | dict[str, list[str]]] = [[]]
+    into = None  # the side of a conflict being read, None between conflicts
+    for line in source_lines(output, keepends=True):
+        marker = line.rstrip("\r\n")
+        if into is None and marker == opening:
+            found.append({"left": [], "base": [], "right": []})
+            into = "left"
+        elif into == "left" and marker == middle:
+            into = "base"
+        elif into == "base" and marker == divider:
+            into = "right"
+        elif into == "right" and marker == closing:
+            found.append([])
+            into = None
+        elif into:
+            found[-1][into].append(line)
+        else:
+            found[-1].append(line)
+    found = [part for part in found if part]
+    conflicts = [part for part in found if isinstance(part, dict)]
+    if into or (count < 127 and len(conflicts) != count):
+        raise MergeError(f"could not read the conflicts git reported in {src.name}")
+
+    texts = [{side: "".join(lines) for side, lines in part.items()} for part in conflicts]
+    if texts and found[-1] is conflicts[-1]:
+        # At the end of a file git ends each side with a newline, whether or not the file did.
+        for side, text in texts[-1].items():
+            while text and text[-1] in "\r\n" and not versions[side].endswith(text[-1]):
+                text = text[:-1]
+            texts[-1][side] = text
+
+    def whole(candidate_at: int | None = None) -> str:
+        pieces, number = [], 0
+        for part in found:
+            if isinstance(part, dict):
+                pieces.append(candidates[number] if number == candidate_at else texts[number]["left"])
+                number += 1
+            else:
+                pieces += part
+        return "".join(pieces)
+
+    candidates = [_combine(text["base"], text["left"], text["right"]) for text in texts]
+    if _parses(whole()):
+        # Words that combine can still come out as broken code; such a candidate is not offered.
+        for number, candidate in enumerate(candidates):
+            if candidate is not None and not _parses(whole(number)):
+                candidates[number] = None
+
+    parts: list[list[str] | Hunk] = []
+    for part in found:
+        if isinstance(part, dict):
+            number = sum(1 for earlier in parts if isinstance(earlier, Hunk))
+            text = texts[number]
+            part = Hunk(src.name, number, text["base"], text["left"], text["right"], candidates[number])
+        parts.append(part)
+    return parts
+
+
+def _parses(text: str) -> bool:
+    try:
+        ast.parse(text)
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _markers(hunk: Hunk) -> list[str]:
+    """An undecided conflict as git would write it into the file."""
+    eol = "\r\n" if "\r\n" in hunk.left + hunk.right else "\n"
+    lines = [f"<<<<<<< left{eol}"]
+    for text, closing in ((hunk.left, "======="), (hunk.right, ">>>>>>> right")):
+        lines += source_lines(text, keepends=True)
+        if text and text[-1] not in "\r\n":
+            lines[-1] += eol
+        lines.append(closing + eol)
+    return lines
+
+
+# The most words on each side of a stretch that are lined up one by one; lining up takes time
+# that grows steeply with their number, so a longer stretch is treated as changed throughout.
+_WORDS_AT_ONCE = 600
+
+
+def _aligned(before: str, after: str) -> tuple[list[str], list[str], list[tuple[int, int, int]]]:
+    """The words of two texts and where they match: (index in before, index in after, how many).
+
+    Lines are matched first and words only within the lines that differ, which keeps a long
+    conflict quick to read and stops a word from being matched to its twin on a far-off line.
+    """
+    old_lines, new_lines = (source_lines(text, keepends=True) for text in (before, after))
+    old, new = ([_TOKEN.findall(line) for line in lines] for lines in (old_lines, new_lines))
+    old_at, new_at = ([0, *accumulate(len(words) for words in lines)] for lines in (old, new))
+    blocks = []
+
+    def match(i1: int, i2: int, j1: int, j2: int) -> None:
+        a = [word for words in old[i1:i2] for word in words]
+        b = [word for words in new[j1:j2] for word in words]
+        if len(a) <= _WORDS_AT_ONCE and len(b) <= _WORDS_AT_ONCE:
+            for i, j, size in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+                if size:
+                    blocks.append((old_at[i1] + i, new_at[j1] + j, size))
+
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            blocks.append((old_at[i1], new_at[j1], old_at[i2] - old_at[i1]))
+        elif tag == "replace" and i2 - i1 == j2 - j1:
+            for offset in range(i2 - i1):
+                match(i1 + offset, i1 + offset + 1, j1 + offset, j1 + offset + 1)
+        elif tag == "replace":
+            match(i1, i2, j1, j2)
+    blocks.append((old_at[-1], new_at[-1], 0))
+    return [word for words in old for word in words], [word for words in new for word in words], blocks
+
+
+def _stable(with_left: list[tuple[int, int, int]], with_right: list[tuple[int, int, int]]):
+    """Stretches of base that both sides kept: (base start, base end, left start, right start)."""
+    i = j = 0
+    while i < len(with_left) and j < len(with_right):
+        base_left, in_left, size_left = with_left[i]
+        base_right, in_right, size_right = with_right[j]
+        start = max(base_left, base_right)
+        end = min(base_left + size_left, base_right + size_right)
+        if start < end:
+            yield start, end, in_left + start - base_left, in_right + start - base_right
+        if base_left + size_left < base_right + size_right:
+            i += 1
+        else:
+            j += 1
+    yield with_left[-1][0], with_left[-1][0], with_left[-1][1], with_right[-1][1]
+
+
+def _combine(base: str, left: str, right: str) -> str | None:
+    """Both sides' edits to a conflict applied word by word; None when they change the same words."""
+    was, ours, with_left = _aligned(base, left)
+    _, theirs, with_right = _aligned(base, right)
+    combined: list[str] = []
+    at_base = at_left = at_right = 0
+    for start, end, in_left, in_right in _stable(with_left, with_right):
+        before, mine, yours = was[at_base:start], ours[at_left:in_left], theirs[at_right:in_right]
+        if mine == yours or yours == before:
+            combined += mine
+        elif mine == before:
+            combined += yours
+        else:
+            return None
+        combined += was[start:end]
+        at_base, at_left, at_right = end, in_left + end - start, in_right + end - start
+    return "".join(combined)
+
+
+def changed_spans(before: str, after: str) -> list[tuple[int, int]]:
+    """The stretches of `after`, as character offsets, whose words are not in `before`."""
+    _, new, blocks = _aligned(before, after)
+    offsets = [0, *accumulate(len(word) for word in new)]
+    spans = []
+    at = 0
+    for _, start, size in blocks:
+        if at < start:
+            spans.append((offsets[at], offsets[start]))
+        at = start + size
+    return spans
+
+
 def _changed(before: list[str], after: list[str]) -> set[int]:
     matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
     return {
@@ -197,7 +444,7 @@ def _changed(before: list[str], after: list[str]) -> set[int]:
     }
 
 
-def _marks(src: Source, merged: str, carried: set[int]) -> dict[str, dict[int, str]]:
+def _marks(src: Source, merged: str, carried: set[int], taken: dict[int, str]) -> dict[str, dict[int, str]]:
     base = source_lines(src.base)
     left = source_lines(src.left)
     right = source_lines(src.right)
@@ -207,6 +454,10 @@ def _marks(src: Source, merged: str, carried: set[int]) -> dict[str, dict[int, s
         index: _origin(index not in not_left, index not in not_right)
         for index in _changed(base, result)
     }
+    for index, choice in taken.items():
+        # A line of a decided conflict that neither side has as written is the two edits combined.
+        if merged_marks.get(index) == "conflict":
+            merged_marks[index] = "mixed" if choice == "candidate" else choice
     merged_marks.update(dict.fromkeys(carried, "carried"))
     return {
         "left": dict.fromkeys(_changed(base, left), "left"),

@@ -17,20 +17,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="python3 -m workbench",
         description="Review a three-way merge in three panes and accept the result.",
     )
-    parser.add_argument("--base", default=FIXTURES / "base.py", help="the file before either edit")
-    parser.add_argument("--left", default=FIXTURES / "left.py", help="the file on the left branch")
-    parser.add_argument("--right", default=FIXTURES / "right.py", help="the file on the right branch")
+    parser.add_argument(
+        "--fixtures",
+        metavar="DIR",
+        default=FIXTURES,
+        help="a directory holding base.py, left.py and right.py, and receipt.py when the set has a caller; "
+        "fixtures/conflict is the set whose edits collide (default: fixtures)",
+    )
+    parser.add_argument("--base", help="the file before either edit (default: base.py in the fixtures directory)")
+    parser.add_argument("--left", help="the file on the left branch (default: left.py there)")
+    parser.add_argument("--right", help="the file on the right branch (default: right.py there)")
     parser.add_argument("--name", default="pricing.py", help="name of that file in the merged tree")
     parser.add_argument(
         "--caller",
         action="append",
         metavar="FILE",
-        help="a file neither branch edited that renames should be carried into (repeatable)",
+        help="a file neither branch edited that renames should be carried into (repeatable; "
+        "default: receipt.py in the fixtures directory, if there is one)",
     )
     parser.add_argument("--out", default=ROOT / "build" / "accepted", help="where Accept writes the merged tree")
     args = parser.parse_args(argv)
+    fixtures = Path(args.fixtures)
+    for side in ("base", "left", "right"):
+        if getattr(args, side) is None:
+            setattr(args, side, fixtures / f"{side}.py")
     if args.caller is None:
-        args.caller = [FIXTURES / "receipt.py"]
+        receipt = fixtures / "receipt.py"
+        args.caller = [receipt] if receipt.exists() else []
     return args
 
 

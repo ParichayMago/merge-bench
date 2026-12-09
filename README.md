@@ -8,11 +8,19 @@ fixtures/receipt.py adds up three prices through `total`. Neither branch edits i
 
 An occurrence of the old name is rewritten only when it can only be the renamed function. One that might be, such as a name that is also assigned or a lookup by string, is left as written and listed under the panes. Clicking an entry scrolls the merged result to that occurrence and highlights it. Rename rewrites that one occurrence to the new name; Keep as written leaves it alone. Either takes the entry off the list, and Accept merge stays disabled until the list is empty.
 
+fixtures/conflict/ is a second set, which the workbench cannot merge on its own. Its base keeps the sum in a local named `total`, the same name as the function, and already rounds with `quantize`. Left renames the function to `subtotal` and the local to `value`; right adds `rounding=ROUND_HALF_UP` to the return line. Both edits land on that line, so the three lines of the function come up as one conflict under the panes: the left version, the right version and a merged candidate side by side, each under the pane it belongs to, with the words each branch changed tinted. The candidate is both edits combined word by word. It is offered, never taken for you, and left out when the branches changed the same words or the combination would not parse. Take one version and the merged pane shows the file with it; the versions not taken stay where they are and can be taken instead. Until then the merged pane shows the conflict between markers. Accept merge stays disabled until every conflict has a version taken and every flagged occurrence is cleared.
+
+A rename is carried into callers only once the file that defines the function has no undecided conflict. This set has no caller: left renames the local as well, which the workbench does not count as a plain rename of the function, so nothing would be carried.
+
 ## Running
 
     python3 -m workbench
 
 Opens the left branch, the right branch and the merged result side by side. Accept merge writes the merged files to build/accepted/ (`pricing.py` is the merged function, `receipt.py` its caller). `python3 -m workbench --help` lists the options for other inputs.
+
+    python3 -m workbench --fixtures fixtures/conflict
+
+Opens the conflict set. Alt+L, Alt+R and Alt+C take the left version, the right version and the candidate; Alt+A accepts. With `[Decimal("1.005"), Decimal("2.10")]` the candidate adds up to 3.11, left alone to 3.10 (it rounds half to even) and right alone to 3.11 from a function still named `total`.
 
 ## Tests
 
@@ -20,4 +28,4 @@ Opens the left branch, the right branch and the merged result side by side. Acce
 
 Without a display the window tests are skipped and only the merge tests run.
 
-The workbench itself needs git on PATH, for `git merge-file`. The tests do not: without git they merge text with the stand-in in tests/git_stub.py, and skip only the two that need the real thing (the comparison with git, and the cold start that opens the workbench in a process of its own). With git, every merge the suite makes is checked against the stand-in.
+The workbench itself needs git on PATH, for `git merge-file`. The tests do not: without git they merge text with the stand-in in tests/git_stub.py, and skip only the ones that need the real thing (the comparisons with git, and the cold starts that open the workbench in a process of its own). With git, every merge the suite makes is checked against the stand-in.

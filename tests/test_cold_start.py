@@ -1,4 +1,4 @@
-"""The whole path in a fresh process: open the workbench, accept the default merge, run the result."""
+"""The whole path in a fresh process: open the workbench, accept a merge with the keyboard, run the result."""
 
 import os
 import shutil
@@ -8,6 +8,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from test_merge import CHOSEN, HEAD, run_pricing
 
 from workbench.__main__ import FIXTURES, ROOT
 
@@ -55,24 +57,31 @@ class ColdStart(unittest.TestCase):
             ["xdotool", *arguments], env=self.env, capture_output=True, text=True, timeout=20, check=True
         ).stdout
 
-    def test_default_merge_is_accepted_with_nothing_touched_first(self):
-        command = [sys.executable, "-m", "workbench", "--out", str(self.out)]
+    def open_workbench(self, *arguments):
+        """Start the workbench and put the pointer over its window, so keys reach it."""
+        command = [sys.executable, "-m", "workbench", *arguments, "--out", str(self.out)]
         workbench = self.start(command, cwd=ROOT, env=self.env, stderr=subprocess.DEVNULL)
         window = self.xdotool("search", "--sync", "--onlyvisible", "--name", "^Merge workbench$").split()[0]
         geometry = dict(line.split("=") for line in self.xdotool("getwindowgeometry", "--shell", window).split())
         time.sleep(0.5)
         self.assertIsNone(workbench.poll())
         self.assertFalse(self.out.exists())
-
-        # One action: Alt+A, the Accept merge button's own shortcut, with the pointer over the
-        # window so the key reaches it. It only works if the button is live from the start,
-        # which it is only when no flag is waiting.
         self.xdotool("mousemove", str(int(geometry["WIDTH"]) // 2), str(int(geometry["HEIGHT"]) // 2))
-        self.xdotool("key", "alt+a")
+        return workbench
+
+    def wait_for(self, path):
         deadline = time.monotonic() + 10
-        while not (self.out / "receipt.py").exists() and time.monotonic() < deadline:
+        while not path.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         time.sleep(0.2)
+
+    def test_default_merge_is_accepted_with_nothing_touched_first(self):
+        self.open_workbench()
+
+        # One action: Alt+A, the Accept merge button's own shortcut. It only works if the button
+        # is live from the start, which it is only when no flag is waiting.
+        self.xdotool("key", "alt+a")
+        self.wait_for(self.out / "receipt.py")
 
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["pricing.py", "receipt.py"])
         pricing = (self.out / "pricing.py").read_text().splitlines()
@@ -102,6 +111,23 @@ class ColdStart(unittest.TestCase):
             [sys.executable, "receipt.py"], cwd=self.out, capture_output=True, text=True, timeout=20
         )
         self.assertEqual((receipt.returncode, receipt.stdout, receipt.stderr), (0, "3.51\n", ""))
+
+    def test_conflict_set_is_accepted_only_after_a_version_is_taken(self):
+        workbench = self.open_workbench("--fixtures", str(FIXTURES / "conflict"))
+
+        # Accept merge is off while the conflict is undecided, so its shortcut does nothing.
+        self.xdotool("key", "alt+a")
+        time.sleep(0.7)
+        self.assertIsNone(workbench.poll())
+        self.assertFalse(self.out.exists())
+
+        # Alt+C is Take candidate; nothing else has to be touched before accepting.
+        self.xdotool("key", "alt+c")
+        self.xdotool("key", "alt+a")
+        self.wait_for(self.out / "pricing.py")
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["pricing.py"])
+        self.assertEqual((self.out / "pricing.py").read_text(), HEAD + CHOSEN["candidate"][0])
+        self.assertEqual(run_pricing(self.out), (0, "subtotal 3.11", ""))
 
 
 if __name__ == "__main__":
