@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -16,7 +18,7 @@ if HAVE_DISPLAY:
     from gi.repository import Gdk, Gtk
 
     from workbench.__main__ import load_sources, parse_args
-    from workbench.merge import Source, merge
+    from workbench.merge import Source, decide, merge
     from workbench.ui import Workbench, code_between
 
     from test_merge import (
@@ -415,6 +417,26 @@ class ConflictWindow(unittest.TestCase):
         card.versions[choice].take.clicked()
         settle()
 
+    def unfold(self, card, window=None):
+        """Open a decided conflict with its disclosure, as a click on its row does."""
+        window = window or self.window
+        self.assertFalse(window.is_open(card.hunk))
+        card.toggle.clicked()
+        settle()
+        self.assertTrue(window.is_open(card.hunk))
+
+    def fold(self, card, window=None):
+        window = window or self.window
+        self.assertTrue(window.is_open(card.hunk))
+        card.toggle.clicked()
+        settle()
+        self.assertFalse(window.is_open(card.hunk))
+
+    def row(self, card):
+        """The one row a card is headed by: plain text while undecided, the disclosure once decided."""
+        self.assertNotEqual(card.title.get_mapped(), card.toggle.get_mapped())
+        return card.row.get_text() if card.toggle.get_mapped() else card.title.get_text()
+
     def pane(self, window=None):
         buffer = (window or self.window).views["merged"].get_buffer()
         return code_between(buffer, buffer.get_start_iter(), buffer.get_end_iter()).splitlines()
@@ -444,7 +466,7 @@ class ConflictWindow(unittest.TestCase):
         """Everything a card shows about its own decision."""
         headings = [column.heading.get_text() for column in card.versions.values()]
         texts = [self.shown(choice, card) for choice, column in card.versions.items() if column.view is not None]
-        return card.title.get_text().split("  ·  ")[1], self.taken(card), headings, texts
+        return self.row(card), card.columns.get_mapped(), self.taken(card), headings, texts
 
     def assert_every_version_is_readable(self, card=None):
         """Each version shows all of its lines, however they wrap: not a one-line summary of them."""
@@ -466,8 +488,10 @@ class ConflictWindow(unittest.TestCase):
 
     def test_each_conflict_is_its_own_decision_with_its_versions_side_by_side(self):
         self.assertEqual(list(self.window.cards), [self.rounding, self.label])
-        self.assertTrue(self.card.title.get_text().startswith("Conflict 1 of 2  pricing.py line 4"))
-        self.assertTrue(self.label_card.title.get_text().startswith("Conflict 2 of 2  pricing.py line 16"))
+        self.assertEqual(self.row(self.card), "Conflict 1 of 2, undecided")
+        self.assertEqual(self.row(self.label_card), "Conflict 2 of 2, undecided")
+        self.assertEqual(self.card.where.get_text(), "pricing.py line 4")
+        self.assertEqual(self.label_card.where.get_text(), "pricing.py line 16")
         self.assertEqual(list(self.card.versions), ["left", "right", "candidate"])
         self.assert_every_version_is_readable()
         self.assertEqual(self.shown("left"), CHOSEN["left"][0])
@@ -506,8 +530,8 @@ class ConflictWindow(unittest.TestCase):
                     yield from buttons(child)
 
         self.assertEqual(list(buttons(column)), [])
-        self.assertEqual(len(list(buttons(self.label_card))), 2)
-        self.assertEqual(len(list(buttons(self.card))), 3)
+        self.assertEqual(len(list(buttons(self.label_card.columns))), 2)
+        self.assertEqual(len(list(buttons(self.card.columns))), 3)
         self.assertEqual(column.heading.get_text(), "Merged candidate")
         self.assertTrue(column.missing.get_mapped())
         self.assertEqual(
@@ -517,6 +541,7 @@ class ConflictWindow(unittest.TestCase):
         )
         # It stays that way once the conflict is decided.
         self.take(self.label_card, "right")
+        self.unfold(self.label_card)
         self.assertEqual(list(buttons(column)), [])
         self.assertEqual(column.heading.get_text(), "Merged candidate  not taken")
         self.assertTrue(column.missing.get_mapped())
@@ -527,7 +552,8 @@ class ConflictWindow(unittest.TestCase):
         self.assertTrue(self.window.counter.get_mapped())
         for card in (self.card, self.label_card):
             self.assertEqual(self.taken(card), [])
-            self.assertIn("undecided", card.title.get_text())
+            self.assertIn("undecided", self.row(card))
+            self.assertTrue(self.window.is_open(card.hunk))
             self.assertTrue(all(column.take.get_sensitive() for column in card.versions.values() if column.take))
         self.assertFalse(self.window.accept_button.get_sensitive())
         self.assertEqual(self.window.status.get_text(), "2 conflicts to decide before you can accept.")
@@ -607,6 +633,8 @@ class ConflictWindow(unittest.TestCase):
             (self.card, self.label_card, ("left", "right", "candidate")),
             (self.label_card, self.card, ("left", "right")),
         ):
+            # The other stays as it is, folded the first time round and open the second.
+            self.unfold(card)
             kept = self.state(other)
             for choice in choices:
                 self.take(card, choice)
@@ -644,7 +672,8 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(self.merged("pricing.py")[:6], (HEAD + CHOSEN["candidate"][0]).splitlines())
         self.assertEqual(self.pane().count("<<<<<<< left"), 1)
 
-        # What was not taken is still there in full, and can still be taken instead.
+        # What was not taken is one click away, there in full, and can still be taken instead.
+        self.unfold(self.card)
         self.assert_every_version_is_readable()
         self.assertEqual(self.taken(), ["candidate"])
         self.assertIn("✓ taken", self.card.versions["candidate"].heading.get_text())
@@ -652,8 +681,280 @@ class ConflictWindow(unittest.TestCase):
         for choice in ("left", "right"):
             self.assertIn("not taken", self.card.versions[choice].heading.get_text())
             self.assertTrue(self.card.versions[choice].take.get_sensitive())
-        self.assertIn("taking the merged candidate", self.card.title.get_text())
+        self.assertEqual(self.row(self.card), "Conflict 1 of 2, took merged candidate")
         self.assertTrue(self.window.conflict_panel.get_mapped())
+
+    def test_a_decided_conflict_folds_to_one_row(self):
+        pane = self.window.scrollers["merged"]
+        heights = [pane.get_allocated_height()]
+        whole = self.card.get_allocated_height()
+        for card, choice, row in (
+            (self.card, "candidate", "Conflict 1 of 2, took merged candidate"),
+            (self.label_card, "right", "Conflict 2 of 2, took right branch"),
+        ):
+            self.assertTrue(card.columns.get_mapped())
+            self.take(card, choice)
+            settle(lambda: card.get_allocated_height() < whole / 3)
+            self.assertEqual(self.row(card), row)
+            self.assertFalse(self.window.is_open(card.hunk))
+            self.assertFalse(card.columns.get_mapped())
+            for column in card.versions.values():
+                self.assertFalse(column.get_mapped())
+            # One row: the disclosure, and nothing taller than a line of it.
+            self.assertTrue(card.toggle.get_mapped())
+            self.assertLess(card.get_allocated_height(), 2 * self.window._line_height)
+            self.assertLess(card.get_allocated_height(), whole / 3)
+            heights.append(pane.get_allocated_height())
+        # The room goes to the panes.
+        self.assertGreater(heights[1], heights[0] + 5 * self.window._line_height)
+        self.assertGreater(heights[2], heights[1] + 3 * self.window._line_height)
+        self.assertEqual(self.card.where.get_text(), "pricing.py line 4")
+        self.assertEqual(self.label_card.where.get_text(), "pricing.py line 10")
+
+    def test_an_undecided_conflict_stays_open_beside_a_folded_one(self):
+        before = self.state(self.label_card)
+        self.take(self.card, "left")
+        self.assertFalse(self.window.is_open(self.rounding))
+        self.assertTrue(self.window.is_open(self.label))
+        self.assertEqual(self.state(self.label_card), before)
+        self.assert_every_version_is_readable(self.label_card)
+        # It has no disclosure, and cannot be folded away from its buttons.
+        self.assertFalse(self.label_card.toggle.get_visible())
+        self.window.set_open(self.label, False)
+        self.label_card.toggle.clicked()
+        settle()
+        self.assertTrue(self.window.is_open(self.label))
+        self.assertEqual(self.state(self.label_card), before)
+
+    def test_the_disclosure_opens_a_decided_conflict_to_its_versions_as_they_were(self):
+        def sizes(card):
+            columns = card.versions.values()
+            return [(column.get_allocated_width(), column.get_allocated_height()) for column in columns]
+
+        for card, choice in ((self.card, "candidate"), (self.label_card, "right")):
+            self.assert_every_version_is_readable(card)
+            before = sizes(card)
+            height = card.get_allocated_height()
+            texts = self.state(card)[-1]
+            self.take(card, choice)
+            self.unfold(card)
+            self.assert_every_version_is_readable(card)
+            settle(lambda: card.get_allocated_height() == height)
+            self.assertEqual(self.state(card)[-1], texts)
+            self.assertEqual(sizes(card), before)
+            self.assertEqual(card.get_allocated_height(), height)
+            # The taken one is outlined, and it alone.
+            self.assertEqual(self.taken(card), [choice])
+            for other, column in card.versions.items():
+                self.assertEqual("✓ taken" in column.heading.get_text(), other == choice)
+                if column.take is not None:
+                    self.assertTrue(column.take.get_mapped())
+                    self.assertEqual(column.take.get_sensitive(), other != choice)
+                else:
+                    self.assertTrue(column.missing.get_mapped())
+            # The row is still there over them, and folds them again.
+            self.assertTrue(card.toggle.get_mapped())
+            self.fold(card)
+            self.assertFalse(card.columns.get_mapped())
+            self.unfold(card)
+            settle(lambda: sizes(card) == before)
+            self.assertEqual(sizes(card), before)
+
+    def test_switching_the_pick_in_an_opened_conflict_changes_its_row_and_the_merged_pane(self):
+        self.take(self.card, "candidate")
+        self.take(self.label_card, "right")
+        self.unfold(self.card)
+        for choice, row in (
+            ("left", "Conflict 1 of 2, took left branch"),
+            ("right", "Conflict 1 of 2, took right branch"),
+            ("candidate", "Conflict 1 of 2, took merged candidate"),
+        ):
+            self.take(self.card, choice)
+            self.assertEqual(self.row(self.card), row)
+            self.assertEqual(self.merged("pricing.py"), pricing(choice, "right").splitlines())
+            self.assertEqual(self.taken(), [choice])
+            # It was opened to compare, so it stays open; the other stays folded.
+            self.assertTrue(self.window.is_open(self.rounding))
+            self.assert_every_version_is_readable()
+            self.assertFalse(self.window.is_open(self.label))
+            self.assertEqual(self.row(self.label_card), "Conflict 2 of 2, took right branch")
+            self.assertEqual(self.window.counter.get_text(), "2 of 2 decided")
+        self.fold(self.card)
+        self.assertEqual(self.row(self.card), "Conflict 1 of 2, took merged candidate")
+
+    def test_folding_and_opening_change_no_pick_and_do_not_let_accept_through(self):
+        self.take(self.card, "candidate")
+        picks = dict(self.window.picks)
+        pane, status = self.pane(), self.window.status.get_text()
+        tree = self.window.result
+
+        def unchanged():
+            self.assertEqual(self.window.picks, picks)
+            self.assertIs(self.window.result, tree)
+            self.assertEqual(self.pane(), pane)
+            self.assertEqual(self.window.status.get_text(), status)
+            self.assertEqual(self.window.counter.get_text(), "1 of 2 decided")
+            self.assertEqual(self.row(self.card), "Conflict 1 of 2, took merged candidate")
+            self.assertEqual(self.taken(self.card), ["candidate"])
+            self.assertEqual(self.taken(self.label_card), [])
+            self.assertFalse(self.window.accept_button.get_sensitive())
+            self.assertTrue(self.window.is_open(self.label))
+
+        unchanged()
+        for _ in range(3):
+            self.unfold(self.card)
+            unchanged()
+            self.fold(self.card)
+            unchanged()
+        # One folded and one open is still one of two: Accept cannot be forced either.
+        self.window.accept_button.clicked()
+        self.window._on_accept(self.window.accept_button)
+        settle()
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.window.accepted)
+        self.assertIn("1 conflict(s) left to decide", self.window.status.get_text())
+
+        # Decided and folded, both, is two of two whichever way the cards stand.
+        self.take(self.label_card, "right")
+        self.assertEqual(self.window.counter.get_text(), "2 of 2 decided")
+        self.assertTrue(self.window.accept_button.get_sensitive())
+        picks = dict(self.window.picks)
+        for card in (self.card, self.label_card):
+            self.unfold(card)
+            self.assertEqual(self.window.picks, picks)
+            self.assertTrue(self.window.accept_button.get_sensitive())
+        self.window.accept_button.clicked()
+        settle()
+        self.assertEqual((self.out / "pricing.py").read_text(), pricing("candidate", "right"))
+
+    def test_conflicts_decided_before_the_window_opens_start_folded(self):
+        result = conflict_set()
+        rounding, label = result.hunks
+        window = self.open(decide(result, {label: "left"}))
+        rounding, label = window.result.hunks
+        first, second = window.cards[rounding], window.cards[label]
+        self.assertEqual(window.counter.get_text(), "1 of 2 decided")
+        self.assertTrue(window.is_open(rounding))
+        self.assertTrue(first.columns.get_mapped())
+        self.assertEqual(first.title.get_text(), "Conflict 1 of 2, undecided")
+        self.assertFalse(first.toggle.get_mapped())
+        self.assertFalse(window.is_open(label))
+        self.assertFalse(second.columns.get_mapped())
+        self.assertFalse(second.title.get_mapped())
+        self.assertEqual(second.row.get_text(), "Conflict 2 of 2, took left branch")
+        self.assertFalse(window.accept_button.get_sensitive())
+        self.unfold(second, window)
+        self.assert_every_version_is_readable(second)
+        self.assertEqual(self.taken(second), ["left"])
+
+    def test_a_conflict_folded_wide_opens_whole_in_a_narrow_window(self):
+        self.take(self.card, "candidate")
+        self.take(self.label_card, "right")
+        heights = [column.view.get_allocated_height() for column in self.card.versions.values()]
+        self.window.resize(760, 640)
+        settle(lambda: self.window.get_allocated_width() <= 760)
+        self.assertLessEqual(self.window.get_allocated_width(), 760)
+        for card in (self.card, self.label_card):
+            self.assertFalse(card.columns.get_mapped())
+            self.unfold(card)
+            self.assert_every_version_is_readable(card)
+        for column, before in zip(self.card.versions.values(), heights):
+            self.assertGreater(column.view.get_allocated_height(), before)
+        self.assertLessEqual(self.window.get_allocated_width(), 760)
+
+    def test_opening_a_conflict_keeps_its_lines_in_sight_in_the_merged_pane(self):
+        self.take(self.card, "candidate")
+        self.take(self.label_card, "right")
+        self.window.resize(760, 640)
+        settle(lambda: self.window.get_allocated_width() <= 760)
+        view = self.window.views["merged"]
+        buffer = view.get_buffer()
+
+        def in_sight(hunk):
+            merged = self.window.result.files[0]
+            line = buffer.get_iter_at_line(self.window._rows[hunk.name][0] + merged.spans[hunk][0])
+            top, height = view.get_line_yrange(line)
+            seen = view.get_visible_rect()
+            return seen.y <= top and top + height <= seen.y + seen.height
+
+        for hunk, card in ((self.rounding, self.card), (self.label, self.label_card)):
+            # Reading the end of the receipt, with the conflict's lines scrolled away.
+            adjustment = self.window.scrollers["merged"].get_vadjustment()
+            adjustment.set_value(adjustment.get_upper())
+            settle(lambda: not in_sight(hunk))
+            self.assertFalse(in_sight(hunk))
+            before = adjustment.get_value()
+            self.unfold(card)
+            settle(lambda: in_sight(hunk))
+            self.assertTrue(in_sight(hunk))
+            # Folding it again scrolls nothing.
+            adjustment.set_value(before)
+            settle()
+            self.fold(card)
+            settle(lambda: False, timeout=0.2)
+            self.assertFalse(in_sight(hunk))
+
+    def test_taking_with_the_keyboard_leaves_the_focus_on_the_folded_row(self):
+        take = self.card.versions["right"].take
+        take.grab_focus()
+        self.assertIs(self.window.get_focus(), take)
+        self.take(self.card, "right")
+        self.assertIs(self.window.get_focus(), self.card.toggle)
+        # Space on the row opens it again.
+        self.card.toggle.activate()
+        settle(lambda: self.window.is_open(self.rounding))
+        self.assertTrue(self.window.is_open(self.rounding))
+
+    @unittest.skipUnless(shutil.which("xdotool"), "needs xdotool to click twice in a real window")
+    def test_a_double_click_on_take_does_not_decide_the_conflict_that_moves_under_it(self):
+        def window_with(lines):
+            base = "a = 1\nkeep_one = 0\nkeep_two = 0\nb = 1\n" + "c = 1\n" * lines
+            window = self.open(merge([Source("settings.py", base, base.replace("1", "2"), base.replace("1", "3"))]))
+            return window, [window.cards[hunk].versions["right"].take for hunk in window.result.hunks]
+
+        def span(window, button):
+            top = button.translate_coordinates(window, 0, 0)[1]
+            return top, top + button.get_allocated_height()
+
+        # Folding the second conflict moves the first one down. Find a second conflict long
+        # enough that the first one's button lands where the second one's was.
+        for lines in range(1, 8):
+            window, (first, second) = window_with(lines)
+            pressed = span(window, second)
+            second.clicked()
+            settle(lambda: span(window, first)[0] > pressed[0] - 60)
+            landed = span(window, first)
+            window.destroy()
+            settle()
+            shared = range(max(pressed[0], landed[0]) + 2, min(pressed[1], landed[1]) - 2)
+            if len(shared) > 4:
+                break
+        else:
+            self.skipTest("no layout here puts one conflict's button where the other's was")
+
+        window, (first, second) = window_with(lines)
+        rounding, label = window.result.hunks
+        x, y = second.translate_coordinates(window, second.get_allocated_width() // 2, 0)[0], shared[len(shared) // 2]
+        left, top = window.get_window().get_origin()[1:]
+
+        def click(times):
+            command = ["xdotool", "mousemove", str(left + x), str(top + y), "click", "--repeat", str(times)]
+            process = subprocess.Popen([*command, "--delay", "120", "1"])
+            self.addCleanup(process.wait)
+            settle(lambda: process.poll() is not None, timeout=10)
+            self.assertEqual(process.returncode, 0)
+            settle(lambda: False, timeout=0.4)
+
+        click(2)
+        self.assertEqual(window.picks, {label: "right"})
+        self.assertEqual(window.counter.get_text(), "1 of 2 decided")
+        self.assertFalse(window.accept_button.get_sensitive())
+        self.assertFalse(window.is_open(label))
+        # The first conflict's button is under the pointer now, and a click meant for it takes.
+        self.assertEqual(span(window, first), landed)
+        settle(lambda: False, timeout=0.5)
+        click(1)
+        self.assertEqual(window.picks, {label: "right", rounding: "right"})
 
     def test_merged_pane_follows_a_change_of_mind(self):
         self.take(self.label_card, "left")
@@ -665,6 +966,8 @@ class ConflictWindow(unittest.TestCase):
         }
         for choice in ("candidate", "left", "right", "candidate"):
             self.take(self.card, choice)
+            if not self.window.is_open(self.rounding):
+                self.unfold(self.card)
             first = self.window._rows["pricing.py"][0]
             self.assertEqual(self.merged("pricing.py"), pricing(choice, "left").splitlines(), choice)
             self.assertEqual(self.taken(), [choice])
@@ -705,6 +1008,7 @@ class ConflictWindow(unittest.TestCase):
                 for card, choice in order:
                     takes = [column.take for column in card.versions.values() if column.take]
                     self.assertFalse(any(take.get_sensitive() for take in takes))
+                    self.unfold(card, window)
                     self.assert_every_version_is_readable(card)
                     self.assertEqual(self.taken(card), [choice])
                 window.destroy()
@@ -789,6 +1093,7 @@ class ConflictWindow(unittest.TestCase):
             self.assertGreater(column.view.get_allocated_height(), before)
         self.card.versions["left"].take.clicked()
         settle()
+        self.unfold(self.card)
         self.assert_every_version_is_readable()
         self.assertLessEqual(self.window.get_allocated_width(), 760)
 
@@ -821,8 +1126,8 @@ class ConflictWindow(unittest.TestCase):
         first, second = (window.cards[hunk] for hunk in window.result.hunks)
         self.assertEqual(window.status.get_text(), "2 conflicts to decide before you can accept.")
         self.assertEqual(window.counter.get_text(), "0 of 2 decided")
-        self.assertIn("Conflict 1 of 2", first.title.get_text())
-        self.assertIn("Conflict 2 of 2", second.title.get_text())
+        self.assertEqual(first.title.get_text(), "Conflict 1 of 2, undecided")
+        self.assertEqual(second.title.get_text(), "Conflict 2 of 2, undecided")
 
         second.versions["right"].take.clicked()
         settle()
@@ -834,15 +1139,17 @@ class ConflictWindow(unittest.TestCase):
         self.assertEqual(self.pane(window)[-1], "b = 3")
         self.assertEqual((self.taken(first), self.taken(second)), ([], ["right"]))
         self.assertEqual(window.counter.get_text(), "1 of 2 decided")
-        self.assertIn("settings.py line 8", second.title.get_text())
+        self.assertEqual(second.row.get_text(), "Conflict 2 of 2, took right branch")
+        self.assertEqual(second.where.get_text(), "settings.py line 8")
 
         first.versions["left"].take.clicked()
         settle()
         self.assertTrue(window.accept_button.get_sensitive())
         self.assertEqual(self.pane(window)[1:], ["a = 2", "keep_one = 0", "keep_two = 0", "b = 3"])
-        self.assertIn("settings.py line 4", second.title.get_text())
+        self.assertEqual(second.where.get_text(), "settings.py line 4")
         self.assertEqual(window.status.get_text(), "Left taken for 1 conflict, right taken for 1 conflict.")
         for card in (first, second):
+            self.unfold(card, window)
             self.assertIsNone(card.versions["candidate"].view)
             for choice in ("left", "right"):
                 self.assertTrue(card.versions[choice].view.get_mapped())

@@ -19,11 +19,11 @@ FOCUS = "focus"
 NUMBER = "number"
 PANES = (("left", "Left branch"), ("right", "Right branch"), ("merged", "Merged result"))
 # The versions of a conflict, in the order of the panes above them:
-# (choice, title, button, as told in a sentence, as counted in the status line).
+# (choice, title, button, as counted in the status line).
 VERSIONS = (
-    ("left", "Left branch", "Take _left", "the left branch's version", "left"),
-    ("right", "Right branch", "Take _right", "the right branch's version", "right"),
-    ("candidate", "Merged candidate", "Take _candidate", "the merged candidate", "merged candidate"),
+    ("left", "Left branch", "Take _left", "left"),
+    ("right", "Right branch", "Take _right", "right"),
+    ("candidate", "Merged candidate", "Take _candidate", "merged candidate"),
 )
 
 # Mark kind -> (colour, legend text). Tints are translucent so they read on light and dark themes.
@@ -71,6 +71,7 @@ def _count(number: int, noun: str) -> str:
 CSS = b"""
 .version { border: 2px solid transparent; padding: 4px 6px 6px 6px; }
 .version.taken { border-color: @theme_selected_bg_color; }
+.fold { padding: 0 8px 0 2px; min-height: 0; }
 """
 
 
@@ -97,6 +98,7 @@ class Workbench(Gtk.Window):
         self.renamed: list[Flag] = []  # flags rewritten to the new name by hand
         self.focused: Flag | None = None
         self.accepted = False
+        self._moved: int | None = None  # when a click last folded or opened a conflict, moving what it points at
         self._rows: dict[str, tuple[int, int]] = {}  # file -> (buffer line of its line 1, width of the number)
         # What tints each line of the merged pane; renaming a flag by hand adds to it.
         self._kinds = {merged.name: dict(merged.marks["merged"]) for merged in result.files}
@@ -146,7 +148,7 @@ class Workbench(Gtk.Window):
             cards = 0
             for hunk in self.cards:
                 lines = max(len(source_lines(text or "")) for text in (hunk.left, hunk.right, hunk.candidate))
-                cards += int(lines * self._line_height) + 84
+                cards += (int(lines * self._line_height) + 84) if self.is_open(hunk) else 34
             height += min(limit, cards) + 40
         if monitor:
             area = monitor.get_workarea()
@@ -261,7 +263,8 @@ class Workbench(Gtk.Window):
         about = Gtk.Label(xalign=0)
         about.set_text(
             "Both branches changed these lines, so nothing is chosen for you. "
-            "Take one version of each; the others stay here to reread, and you can change your mind."
+            "Take one version of each. A decided conflict folds to one row; open it to reread what you "
+            "gave up or to change your mind."
         )
         about.set_ellipsize(Pango.EllipsizeMode.END)
         heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -295,20 +298,67 @@ class Workbench(Gtk.Window):
     def _card(self, hunk: Hunk) -> Gtk.Box:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         card.hunk = hunk
+        # One row says which conflict this is and what was taken for it. Undecided, the row is
+        # plain text over the versions; decided, it is a button that folds them away and back.
         card.title = Gtk.Label(xalign=0)
-        card.title.set_ellipsize(Pango.EllipsizeMode.END)
         card.title.set_margin_start(10)
         card.title.set_margin_bottom(2)
-        card.pack_start(card.title, False, False, 0)
+        card.row = Gtk.Label(xalign=0)
+        card.arrow = Gtk.Image()
+        inside = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        inside.pack_start(card.arrow, False, False, 0)
+        inside.pack_start(card.row, False, False, 0)
+        card.toggle = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        card.toggle.set_name("fold")
+        card.toggle.get_style_context().add_class("fold")
+        card.toggle.add(inside)
+        card.toggle.set_margin_start(2)
+        card.toggle.connect("clicked", lambda _button: self.set_open(hunk, not self.is_open(hunk)))
+        card.where = Gtk.Label(xalign=0)
+        card.where.set_ellipsize(Pango.EllipsizeMode.END)
+        card.where.get_style_context().add_class("dim-label")
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        head.pack_start(card.title, False, False, 0)
+        head.pack_start(card.toggle, False, False, 0)
+        head.pack_start(card.where, True, True, 0)
+        card.pack_start(head, False, False, 0)
 
         # The same three columns as the panes, so each version sits under the pane it belongs to.
-        columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=1, homogeneous=True)
+        card.columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=1, homogeneous=True)
         card.versions = {}
-        for choice, title, take, _, _ in VERSIONS:
+        for choice, title, take, _ in VERSIONS:
             card.versions[choice] = self._version(hunk, choice, title, take)
-            columns.pack_start(card.versions[choice], True, True, 0)
-        card.pack_start(columns, False, False, 0)
+            card.columns.pack_start(card.versions[choice], True, True, 0)
+        card.pack_start(card.columns, False, False, 0)
+        # Which of these show is this window's to say, not show_all's.
+        for widget in (card.title, card.toggle, card.columns):
+            widget.show_all()
+            widget.set_no_show_all(True)
+        card.columns.set_visible(hunk not in self.picks)
         return card
+
+    def is_open(self, hunk: Hunk) -> bool:
+        """Whether a conflict's versions are on screen, rather than folded to its one row."""
+        return self.cards[hunk].columns.get_visible()
+
+    def set_open(self, hunk: Hunk, wanted: bool) -> None:
+        """Fold a decided conflict to its row, or open it again. Only what is on screen changes."""
+        card = self.cards[hunk]
+        wanted = wanted or hunk not in self.picks  # an undecided conflict needs its versions to be decided
+        if wanted == self.is_open(hunk):
+            return
+        card.columns.set_visible(wanted)
+        self._show_fold(card)
+        if self._by_pointer():
+            self._moved = Gtk.get_current_event_time()
+        if wanted:
+            # Its versions take room from the panes; keep the lines they are about in sight.
+            self._scroll_to_hunk(hunk)
+
+    def _show_fold(self, card: Gtk.Box) -> None:
+        showing = card.columns.get_visible()
+        card.arrow.set_from_icon_name("pan-down-symbolic" if showing else "pan-end-symbolic", Gtk.IconSize.BUTTON)
+        card.toggle.set_tooltip_text("Fold this conflict to one row" if showing else "Show its versions again")
 
     def _version(self, hunk: Hunk, choice: str, title: str, take: str) -> Gtk.Box:
         """One version of a conflict: what it is, its lines, and the button that takes it."""
@@ -377,7 +427,7 @@ class Workbench(Gtk.Window):
         column.take = Gtk.Button.new_with_mnemonic(take)
         column.take_label = take
         column.take.set_name(f"take-{choice}")
-        column.take.connect("clicked", lambda _button: self.take(hunk, choice))
+        column.take.connect("clicked", self._on_take_clicked, hunk, choice)
         column.take.connect("mnemonic-activate", self._on_take_shortcut, hunk, choice)
         head.pack_end(column.take, False, False, 0)
         return column
@@ -396,6 +446,20 @@ class Workbench(Gtk.Window):
                 frame.set_min_content_height(wanted)
         return GLib.SOURCE_REMOVE
 
+    @staticmethod
+    def _by_pointer() -> bool:
+        event = Gtk.get_current_event()
+        return event is not None and event.type == Gdk.EventType.BUTTON_RELEASE
+
+    def _on_take_clicked(self, _button: Gtk.Button, hunk: Hunk, choice: str) -> None:
+        # Folding or opening a conflict moves the others, and can put one of their buttons under
+        # the pointer. The second click of a double click must not decide a conflict that way.
+        if self._by_pointer() and self._moved is not None:
+            wait = self.get_settings().get_property("gtk-double-click-time")
+            if 0 <= Gtk.get_current_event_time() - self._moved <= wait:
+                return
+        self.take(hunk, choice)
+
     def _on_take_shortcut(self, _button: Gtk.Button, cycling: bool, hunk: Hunk, choice: str) -> bool:
         if cycling:
             return False  # something else shares the shortcut: GTK moves between the two
@@ -408,6 +472,9 @@ class Workbench(Gtk.Window):
         """Decide a conflict, or change the decision; the merged result is rebuilt from the picks."""
         if self.accepted or self.picks.get(hunk) == choice:
             return
+        first = hunk not in self.picks
+        focus = self.get_focus()
+        held = focus is not None and focus.is_ancestor(self.cards[hunk])
         try:
             result = decide(self.result, {**self.picks, hunk: choice})
         except MergeError as error:
@@ -429,14 +496,24 @@ class Workbench(Gtk.Window):
         self._fill(buffer, "merged")
         self._show_flags()
         self._show_picks()
+        if first:
+            # Decided, it folds to its row and hands the room back to the panes. A change of
+            # mind in a conflict opened again leaves it open, to go on comparing.
+            self.set_open(hunk, False)
+            if held:
+                # The button that was pressed is out of sight; its row is where the keyboard goes on.
+                self.cards[hunk].toggle.grab_focus()
         self._show_legend()
         self._refresh()
-        merged = next(merged for merged in result.files if merged.name == hunk.name)
+        self._scroll_to_hunk(hunk)
+
+    def _scroll_to_hunk(self, hunk: Hunk) -> None:
+        merged = next(merged for merged in self.result.files if merged.name == hunk.name)
+        buffer = self.views["merged"].get_buffer()
         self._scroll_to(buffer.get_iter_at_line(self._rows[hunk.name][0] + merged.spans[hunk][0]))
 
     def _show_picks(self) -> None:
-        """Bring every conflict's heading, outline and buttons in line with what has been taken."""
-        told = {choice: text for choice, _, _, text, _ in VERSIONS}
+        """Bring every conflict's row, outline and buttons in line with what has been taken."""
         lines = {hunk: merged.spans[hunk][0] + 1 for merged in self.result.files for hunk in merged.hunks}
         if self.cards:
             self.counter.set_text(f"{len(self.picks)} of {len(self.cards)} decided")
@@ -446,12 +523,16 @@ class Workbench(Gtk.Window):
         current = undecided[0] if undecided and not self.accepted else None
         for number, (hunk, card) in enumerate(self.cards.items(), 1):
             taken = self.picks.get(hunk)
-            where = f"{GLib.markup_escape_text(hunk.name)} line {lines[hunk]}"
+            which = f"<b>Conflict {number} of {len(self.cards)}</b>"
+            card.title.set_markup(f'{which}, <span foreground="{KINDS["conflict"][0]}">undecided</span>')
             if taken:
-                state = f"taking {told[taken]}; the rest stays here to reread"
-            else:
-                state = f'<span foreground="{KINDS["conflict"][0]}">undecided</span>'
-            card.title.set_markup(f"<b>Conflict {number} of {len(self.cards)}</b>  {where}  ·  {state}")
+                card.row.set_markup(f"{which}, took {card.versions[taken].title.lower()}")
+            card.where.set_text(f"{hunk.name} line {lines[hunk]}")
+            card.title.set_visible(not taken)
+            card.toggle.set_visible(bool(taken))
+            if not taken:
+                card.columns.set_visible(True)
+            self._show_fold(card)
             for choice, column in card.versions.items():
                 style = column.get_style_context()
                 if choice == taken:
@@ -676,7 +757,7 @@ class Workbench(Gtk.Window):
     def _decisions(self) -> str:
         counts = []
         taken = list(self.picks.values())
-        for choice, _, _, _, short in VERSIONS:
+        for choice, _, _, short in VERSIONS:
             if choice in taken:
                 counts.append(f"{short} taken for {_count(taken.count(choice), 'conflict')}")
         if self.renamed:
