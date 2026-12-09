@@ -14,6 +14,7 @@ from git_stub import HAVE_GIT, merge_file, real_run, setUpModule, tearDownModule
 
 from workbench.__main__ import FIXTURES, load_sources, main, parse_args
 from workbench.merge import MergeError, Rename, Source, accept, carry_rename, changed_spans, decide, merge, resolved
+from workbench.rename import find_renames
 
 RENAME = Rename("pricing.py", "total", "subtotal", "left")
 
@@ -544,8 +545,23 @@ CHOSEN = {
 }
 
 
+# What the conflict set's receipt prints once each choice is accepted, and the only lines of it
+# that taking the rename (the candidate or left) changes.
+PRINTS = {"candidate": "3.11", "left": "3.10", "right": "3.11"}
+CARRIED = [
+    ("from pricing import total", "from pricing import subtotal"),
+    ("    return total(prices)", "    return subtotal(prices)"),
+]
+
+
 def conflict_set():
     return merge(load_sources(parse_args(["--fixtures", str(CONFLICT_SET)])))
+
+
+def changed_lines(before, after):
+    before, after = before.splitlines(), after.splitlines()
+    assert len(before) == len(after)
+    return [(old, new) for old, new in zip(before, after) if old != new]
 
 
 def two_conflicts():
@@ -569,10 +585,15 @@ class ConflictFixture(unittest.TestCase):
     def setUp(self):
         self.result = conflict_set()
         self.hunk = self.result.hunks[0]
+        self.receipt = Path(CONFLICT_SET, "receipt.py").read_text()
 
     def test_set_stands_apart_from_the_clean_one(self):
-        self.assertEqual([merged.name for merged in self.result.files], ["pricing.py"])
-        self.assertEqual(sorted(path.name for path in CONFLICT_SET.iterdir()), ["base.py", "left.py", "right.py"])
+        self.assertEqual([merged.name for merged in self.result.files], ["pricing.py", "receipt.py"])
+        self.assertEqual(
+            sorted(path.name for path in CONFLICT_SET.iterdir() if path.is_file()),
+            ["base.py", "left.py", "receipt.py", "right.py"],
+        )
+        self.assertNotEqual(self.receipt, Path(FIXTURES, "receipt.py").read_text())
         clean = merge(load_sources(parse_args([])))
         self.assertTrue(clean.clean)
         self.assertEqual(clean.hunks, [])
@@ -587,6 +608,64 @@ class ConflictFixture(unittest.TestCase):
         )
         self.assertEqual(left, HEAD + CHOSEN["left"][0])
         self.assertEqual(right, HEAD + CHOSEN["right"][0])
+
+    def test_receipt_uses_the_name_as_function_local_and_attribute(self):
+        lines = self.receipt.splitlines()
+        for line in (
+            "from pricing import total",
+            '    total = Decimal("0")',
+            "        total += price",
+            "    if summary.total <= 0:",
+            '    prices = [Decimal("1.005"), Decimal("2.10")]',
+            "    return total(prices)",
+        ):
+            self.assertEqual(lines.count(line), 1, line)
+        self.assertEqual(self.receipt.count("total("), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Before either branch: the receipt runs against the base as it stands.
+            Path(tmp, "pricing.py").write_text(Path(CONFLICT_SET, "base.py").read_text())
+            Path(tmp, "receipt.py").write_text(self.receipt)
+            self.assertEqual(run_receipt(tmp), (0, "3.10", ""))
+
+    def test_rename_is_seen_though_left_renames_the_local_with_it(self):
+        self.assertEqual(self.result.renames, [RENAME])
+
+    def test_receipt_is_left_alone_until_the_conflict_is_decided(self):
+        self.assertEqual(self.result.files[1].merged, self.receipt)
+        self.assertEqual(self.result.carried, [])
+        self.assertEqual(self.result.flags, [])
+        self.assertEqual(self.result.files[1].marks["merged"], {})
+
+    def test_receipt_follows_the_rename_only_where_the_choice_keeps_it(self):
+        for choice in ("candidate", "left"):
+            with self.subTest(choice):
+                result = decide(self.result, {self.hunk: choice})
+                receipt = result.files[1]
+                self.assertEqual(changed_lines(self.receipt, receipt.merged), CARRIED)
+                self.assertEqual([(carried.name, carried.places) for carried in result.carried], [("receipt.py", 2)])
+                self.assertEqual(receipt.marks["merged"], {2: "carried", 23: "carried"})
+                self.assertEqual(names(receipt.merged).count("subtotal"), 2)
+                self.assertEqual(names(receipt.merged).count("total"), names(self.receipt).count("total") - 2)
+                # Nothing is left for a person to clear.
+                self.assertEqual(result.flags, [])
+        right = decide(self.result, {self.hunk: "right"})
+        self.assertEqual(right.files[1].merged, self.receipt)
+        self.assertEqual((right.carried, right.flags), ([], []))
+        self.assertEqual(right.files[1].marks["merged"], {})
+
+    def test_each_accepted_receipt_runs_and_right_comes_back_byte_for_byte(self):
+        original = Path(CONFLICT_SET, "receipt.py").read_bytes()
+        for choice, printed in PRINTS.items():
+            with self.subTest(choice), tempfile.TemporaryDirectory() as tmp:
+                # No flags are passed as kept or renamed: there are none to decide.
+                accept(decide(self.result, {self.hunk: choice}), tmp)
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["pricing.py", "receipt.py"])
+                written = Path(tmp, "receipt.py").read_bytes()
+                if choice == "right":
+                    self.assertEqual(written, original)
+                else:
+                    self.assertEqual(changed_lines(original.decode(), written.decode()), CARRIED)
+                self.assertEqual(run_receipt(tmp), (0, printed, ""))
 
     def test_edits_to_the_return_line_are_one_conflict_left_undecided(self):
         self.assertFalse(self.result.clean)
@@ -654,6 +733,60 @@ class ConflictFixture(unittest.TestCase):
         paths = [str(CONFLICT_SET / f"{side}.py") for side in ("left", "base", "right")]
         proc = real_run(["git", "merge-file", "-p", *paths], capture_output=True)
         self.assertEqual(proc.returncode, 1)
+
+
+def function(head, *body):
+    return f"def {head}:\n" + "".join(f"    {line}\n" for line in body)
+
+
+class RenamedWithItsLocals(unittest.TestCase):
+    """A renamed function is still that function when its own locals were renamed along with it."""
+
+    BASE = function("total(prices)", "total = sum(prices)", "return total * RATE")
+    RENAMED = function("subtotal(prices)", "value = sum(prices)", "return value * RATE")
+
+    def renames(self, left, base=BASE):
+        found = find_renames("pricing.py", base, {"left": left, "right": base})
+        return [(rename.old, rename.new) for rename in found]
+
+    def test_local_renamed_everywhere(self):
+        self.assertEqual(self.renames(self.RENAMED), [("total", "subtotal")])
+
+    def test_two_locals_trading_names(self):
+        base = function("total(a)", "x = a + 1", "y = a + 2", "return x - y")
+        left = function("subtotal(a)", "y = a + 1", "x = a + 2", "return y - x")
+        self.assertEqual(self.renames(left, base), [("total", "subtotal")])
+
+    def test_changes_that_are_more_than_a_local_rename(self):
+        cases = {
+            "the local is renamed in one place": ("subtotal(prices)", "value = sum(prices)", "return total * RATE"),
+            "the parameter is renamed": ("subtotal(items)", "total = sum(items)", "return total * RATE"),
+            "a global is renamed": ("subtotal(prices)", "total = sum(prices)", "return total * FEE"),
+            "the local takes a global's name": ("subtotal(prices)", "RATE = sum(prices)", "return RATE * RATE"),
+            "the body changes too": ("subtotal(prices)", "value = sum(prices)", "return value + RATE"),
+            "an attribute is renamed": ("subtotal(prices)", "value = sum(prices)", "return value * RATE.real"),
+        }
+        for why, left in cases.items():
+            with self.subTest(why):
+                self.assertEqual(self.renames(function(*left)), [])
+
+    def test_names_that_are_not_plain_locals_cannot_be_renamed(self):
+        cases = {
+            "declared global": ("total(prices)", "global total", "{0} = sum(prices)", "return {0}"),
+            "seen by an inner function": ("total(prices)", "{0} = sum(prices)", "return (lambda: {0})()"),
+            "bound by a comprehension": ("total(prices)", "{0} = 0", "return [{0} for {0} in prices]"),
+            "read through locals()": ("total(prices)", "{0} = sum(prices)", "return locals()"),
+            "also a default, read outside": ("total(prices, start={0})", "{0} = sum(prices)", "return {0}"),
+            "bound by an import": ("total(prices)", "import total", "{0} = sum(prices)", "return {0}"),
+            "bound by a handler": ("total(prices)", "try:", "    {0} = 1", "except E as total:", "    pass"),
+        }
+        for why, lines in cases.items():
+            with self.subTest(why):
+                base = function(*lines).format("total")
+                renamed = function(*lines).format("value").replace("def total", "def subtotal")
+                self.assertEqual(self.renames(renamed, base), [])
+                # The same function renamed with nothing else touched is still a rename.
+                self.assertEqual(self.renames(base.replace("def total", "def subtotal"), base), [("total", "subtotal")])
 
 
 class Decisions(unittest.TestCase):

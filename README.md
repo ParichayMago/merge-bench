@@ -10,7 +10,9 @@ An occurrence of the old name is rewritten only when it can only be the renamed 
 
 fixtures/conflict/ is a second set, which the workbench cannot merge on its own. Its base keeps the sum in a local named `total`, the same name as the function, and already rounds with `quantize`. Left renames the function to `subtotal` and the local to `value`; right adds `rounding=ROUND_HALF_UP` to the return line. Both edits land on that line, so the three lines of the function come up as one conflict under the panes: the left version, the right version and a merged candidate side by side, each under the pane it belongs to, with the words each branch changed tinted. The candidate is both edits combined word by word. It is offered, never taken for you, and left out when the branches changed the same words or the combination would not parse. Take one version and the merged pane shows the file with it; the versions not taken stay where they are and can be taken instead. Until then the merged pane shows the conflict between markers. Accept merge stays disabled until every conflict has a version taken and every flagged occurrence is cleared.
 
-A rename is carried into callers only once the file that defines the function has no undecided conflict. This set has no caller: left renames the local as well, which the workbench does not count as a plain rename of the function, so nothing would be carried.
+fixtures/conflict/receipt.py is that set's caller. It imports `total`, calls it once on its own two prices, adds them up in a local named `total` and reads `summary.total`. A rename is carried into callers only once the file that defines the function has no undecided conflict, and only if the choice kept it: take the candidate or left and the receipt's import and call become `subtotal`, with the local and the attribute as written; take right and the receipt comes back byte for byte. Nothing in it is flagged.
+
+A function still counts as renamed when the branch renamed its own locals along with it, as left does here. Each renamed local has to be renamed everywhere in the function and be nothing but a local: not a parameter, a global, a name an inner function or a comprehension uses, or one read through `locals()`. Any other change to the function makes it a different function, and nothing is carried.
 
 ## Running
 
@@ -20,7 +22,7 @@ Opens the left branch, the right branch and the merged result side by side. Acce
 
     python3 -m workbench --fixtures fixtures/conflict
 
-Opens the conflict set. Alt+L, Alt+R and Alt+C take the left version, the right version and the candidate; Alt+A accepts. With `[Decimal("1.005"), Decimal("2.10")]` the candidate adds up to 3.11, left alone to 3.10 (it rounds half to even) and right alone to 3.11 from a function still named `total`.
+Opens the conflict set. Alt+L, Alt+R and Alt+C take the left version, the right version and the candidate; Alt+A accepts. The accepted receipt prints 3.11 with the candidate, 3.10 with left alone (it rounds half to even) and 3.11 with right alone, from a function still named `total`.
 
 ## Tests
 

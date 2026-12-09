@@ -65,14 +65,91 @@ def _functions(text: str) -> dict[str, ast.AST] | None:
     }
 
 
-def _shape(node: ast.AST) -> str:
-    clone = copy.copy(node)
+def _shape(node: ast.AST, names: bool = True) -> str:
+    """A function without its own name, and with names=False without the names it uses either."""
+    clone = copy.copy(node) if names else copy.deepcopy(node)
     clone.name = ""
+    if not names:
+        for name in _names(clone):
+            name.id = ""
     return ast.dump(clone)
 
 
+def _names(function: ast.AST) -> list[ast.Name]:
+    return [node for node in ast.walk(function) if isinstance(node, ast.Name)]
+
+
+# What makes a name inside a function mean something other than that function's own local.
+_INNER_SCOPES = tuple(
+    getattr(ast, kind)
+    for kind in ("FunctionDef", "AsyncFunctionDef", "Lambda", "ClassDef", "TypeAlias")
+    if hasattr(ast, kind)  # type statements came with Python 3.12
+)
+LOCALS_BY_NAME = {"locals", "vars", "dir", "eval", "exec"}
+
+
+def _held_names(function: ast.AST) -> set[str] | None:
+    """The names in a function that are not plain locals of it, so renaming them is a real change.
+
+    None when no local can be told apart safely: the function holds another scope, or reads its
+    locals by name.
+    """
+    args = function.args
+    params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+    params = [param for param in params if param is not None]
+    held = {param.arg for param in params}
+    # Decorators, defaults and annotations are read outside the function.
+    outside = [*function.decorator_list, *args.defaults, *args.kw_defaults, function.returns]
+    outside += [param.annotation for param in params]
+    for expression in outside:
+        if expression is not None:
+            held.update(name.id for name in _names(expression))
+    for statement in function.body:
+        for node in ast.walk(statement):
+            if isinstance(node, _INNER_SCOPES):
+                return None
+            if isinstance(node, ast.Name) and node.id in LOCALS_BY_NAME:
+                return None
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                held.update(node.names)
+            elif isinstance(node, ast.alias):
+                held.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, ast.comprehension):
+                # Bound in the comprehension only; the same name outside it is something else.
+                held.update(name.id for name in _names(node.target))
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                held.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                held.add(node.rest)
+    return held
+
+
+def _same_function(before: ast.AST, after: ast.AST) -> bool:
+    """Whether a function changed in nothing but its name and what it calls its own locals."""
+    if _shape(before) == _shape(after):
+        return True
+    if _shape(before, names=False) != _shape(after, names=False):
+        return False
+    held = _held_names(before), _held_names(after)
+    if None in held:
+        return False
+    # The two are the same tree apart from names, so their names come in the same order.
+    names = _names(before), _names(after)
+    bound = [{name.id for name in side if not isinstance(name.ctx, ast.Load)} for side in names]
+    forward: dict[str, str] = {}
+    backward: dict[str, str] = {}
+    for old, new in zip(*names):
+        # Each name stands for one name on the other side, everywhere, and the other way round.
+        if forward.setdefault(old.id, new.id) != new.id or backward.setdefault(new.id, old.id) != old.id:
+            return False
+    return all(
+        old == new or (old in bound[0] and new in bound[1] and old not in held[0] and new not in held[1])
+        for old, new in forward.items()
+    )
+
+
 def find_renames(name: str, base: str, sides: dict[str, str]) -> list[Rename]:
-    """Top-level functions a side renamed without changing anything else about them."""
+    """Top-level functions a side renamed, changing nothing else but the names of their own locals."""
     before = _functions(base)
     if before is None:
         return []
@@ -86,7 +163,7 @@ def find_renames(name: str, base: str, sides: dict[str, str]) -> list[Rename]:
         for old in before:
             if old in after:
                 continue
-            matches = [new for new in added if _shape(after[new]) == _shape(before[old])]
+            matches = [new for new in added if _same_function(before[old], after[new])]
             if len(matches) != 1:
                 continue
             if old in found and found[old].new != matches[0]:

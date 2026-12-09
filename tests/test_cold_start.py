@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_merge import CHOSEN, HEAD, run_pricing
+from test_merge import CARRIED, CHOSEN, CONFLICT_SET, HEAD, changed_lines, run_receipt
 
 from workbench.__main__ import FIXTURES, ROOT
 
@@ -125,9 +125,11 @@ class ColdStart(unittest.TestCase):
         self.xdotool("key", "alt+c")
         self.xdotool("key", "alt+a")
         self.wait_for(self.out / "pricing.py")
-        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["pricing.py"])
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["pricing.py", "receipt.py"])
         self.assertEqual((self.out / "pricing.py").read_text(), HEAD + CHOSEN["candidate"][0])
-        self.assertEqual(run_pricing(self.out), (0, "subtotal 3.11", ""))
+        before, after = (CONFLICT_SET / "receipt.py").read_text(), (self.out / "receipt.py").read_text()
+        self.assertEqual(changed_lines(before, after), CARRIED)
+        self.assertEqual(run_receipt(self.out), (0, "3.11", ""))
 
 
 if __name__ == "__main__":
