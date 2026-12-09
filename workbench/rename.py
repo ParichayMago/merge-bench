@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -25,6 +26,14 @@ OTHER = "other"
 
 LOOKUPS_BY_NAME = {"getattr", "hasattr", "setattr", "delattr"}
 
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def source_lines(text: str, keepends: bool = False) -> list[str]:
+    """Lines as Python counts them; str.splitlines also breaks on form feeds and the like."""
+    lines = _LINE.findall(text)
+    return lines if keepends else [line.rstrip("\r\n") for line in lines]
+
 
 @dataclass(frozen=True)
 class Rename:
@@ -39,8 +48,9 @@ class Carry:
     text: str
     lines: set[int] = field(default_factory=set)  # indices of the lines rewritten
     places: int = 0
-    # (line number, first column, column after the last, reason) of each occurrence left alone
-    flags: list[tuple[int, int, int, str]] = field(default_factory=list)
+    # Each occurrence left alone: (line number, first column, column after the last, reason,
+    # whether those columns hold exactly the old name and so can be renamed on their own).
+    flags: list[tuple[int, int, int, str, bool]] = field(default_factory=list)
 
 
 def _functions(text: str) -> dict[str, ast.AST] | None:
@@ -160,7 +170,8 @@ class _References(ast.NodeVisitor):
         self.imports: list[tuple[_Scope, ast.alias]] = []
         self.lookups: list[tuple[_Scope, ast.AST, ast.Constant]] = []
         self.spans: set[tuple[int, int, int]] = set()  # (line number, start byte, end byte)
-        self.flags: set[tuple[int, int, int | None, str]] = set()  # (line number, start byte, end byte, reason)
+        # (line number, start byte, end byte, reason, text to find the old name at the end of)
+        self.flags: set[tuple[int, int, int | None, str, str | None]] = set()
         self.visit(tree)
         self._resolve()
 
@@ -310,24 +321,25 @@ class _References(ast.NodeVisitor):
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value == f"{self.target}.{self.old}":
-            self._flag(node, f'"{node.value}" names the function in a string')
+            self._flag(node, f'"{node.value}" names the function in a string', node.value)
 
     def _exports(self, node: ast.AST) -> None:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         if self.defining and any(isinstance(target, ast.Name) and target.id == "__all__" for target in targets):
             for item in ast.walk(node.value):
                 if isinstance(item, ast.Constant) and item.value == self.old:
-                    self._flag(item, f'"{self.old}" is listed in __all__')
+                    self._flag(item, f'"{self.old}" is listed in __all__', self.old)
         self.generic_visit(node)
 
     visit_Assign = visit_AugAssign = _exports
 
     # Verdicts
 
-    def _flag(self, node: ast.AST, reason: str) -> None:
+    def _flag(self, node: ast.AST, reason: str, inside: str | None = None) -> None:
+        """Flag a node; for a string literal, `inside` is the value whose tail is the old name."""
         # A node that runs past its first line is marked to the end of that line.
         end = node.end_col_offset if node.end_lineno == node.lineno else None
-        self.flags.add((node.lineno, node.col_offset, end, reason))
+        self.flags.add((node.lineno, node.col_offset, end, reason, inside))
 
     def _resolve(self) -> None:
         old = self.old
@@ -337,7 +349,7 @@ class _References(ast.NodeVisitor):
             if _verdict(scope.bindings[old]) == "rename":
                 self.spans.add((alias.lineno, alias.col_offset, alias.col_offset + self.size))
             else:
-                self.flags.add((alias.lineno, alias.col_offset, alias.col_offset + self.size, mixed))
+                self.flags.add((alias.lineno, alias.col_offset, alias.col_offset + self.size, mixed, None))
         for scope, node in self.names:
             found = scope.lookup(old)
             if found is None:
@@ -358,10 +370,10 @@ class _References(ast.NodeVisitor):
                 self.spans.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset))
             elif verdict == "mixed":
                 reason = f"{_dotted(node.value)} is not always the {self.target} module here"
-                self.flags.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset, reason))
+                self.flags.add((node.end_lineno, node.end_col_offset - self.size, node.end_col_offset, reason, None))
         for scope, base, name in self.lookups:
             if self._is_target(scope, base) != "leave":
-                self._flag(name, f'"{old}" is looked up on {self.target} by name')
+                self._flag(name, f'"{old}" is looked up on {self.target} by name', old)
 
     def _is_target(self, scope: _Scope, node: ast.AST) -> str:
         """Whether an expression is the defining module: "rename" for yes, "mixed", or "leave"."""
@@ -386,15 +398,26 @@ def carry_rename(rename: Rename, name: str, text: str) -> Carry:
     except SyntaxError:
         return Carry(text)
     references = _References(tree, rename, defining=name == rename.module)
-    lines = text.splitlines(keepends=True)
+    lines = source_lines(text, keepends=True)
     old, new = rename.old.encode("utf-8"), rename.new.encode("utf-8")
     carry = Carry(text)
-    flags = set(references.flags)
+
+    flags = set()
+    for lineno, start, end, reason, inside in references.flags:
+        raw = lines[lineno - 1].encode("utf-8")
+        if inside is not None and end is not None:
+            # Narrow a string literal to the name inside it, when it is spelled out once.
+            literal, wanted = raw[start:end], inside.encode("utf-8")
+            if literal.count(wanted) == 1:
+                end = start + literal.index(wanted) + len(wanted)
+                start = end - len(old)
+        flags.add((lineno, start, end, reason, end is not None and raw[start:end] == old))
+
     rewritten: dict[int, list[int]] = {}
     for lineno, start, end in sorted(references.spans, reverse=True):
         raw = lines[lineno - 1].encode("utf-8")
         if raw[start:end] != old:
-            flags.add((lineno, 0, None, f"{rename.old} could not be located on this line"))
+            flags.add((lineno, 0, None, f"{rename.old} could not be located on this line", False))
             continue
         lines[lineno - 1] = (raw[:start] + new + raw[end:]).decode("utf-8")
         rewritten.setdefault(lineno, []).append(start)
@@ -402,11 +425,11 @@ def carry_rename(rename: Rename, name: str, text: str) -> Carry:
         carry.places += 1
     carry.text = "".join(lines)
 
-    for lineno, start, end, reason in sorted(flags, key=lambda flag: (flag[0], flag[1], flag[3])):
+    for lineno, start, end, reason, renameable in sorted(flags, key=lambda flag: (flag[0], flag[1], flag[3])):
         raw = lines[lineno - 1].rstrip("\r\n").encode("utf-8")
         # Rewrites earlier on the same line moved this occurrence along.
         moved = (len(new) - len(old)) * sum(1 for other in rewritten.get(lineno, []) if other < start)
         first = len(raw[: start + moved].decode("utf-8"))
         last = len(raw.decode("utf-8")) if end is None else len(raw[: end + moved].decode("utf-8"))
-        carry.flags.append((lineno, first, last, reason))
+        carry.flags.append((lineno, first, last, reason, renameable))
     return carry

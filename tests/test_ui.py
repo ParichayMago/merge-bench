@@ -4,6 +4,8 @@ import time
 import unittest
 from pathlib import Path
 
+from git_stub import setUpModule, tearDownModule  # noqa: F401
+
 HAVE_DISPLAY = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 if HAVE_DISPLAY:
@@ -17,7 +19,7 @@ if HAVE_DISPLAY:
     from workbench.merge import Source, merge
     from workbench.ui import Workbench, code_between
 
-    from test_merge import conflicting
+    from test_merge import GETATTR_RECEIPT, conflicting, run_receipt
 
 
 def settle(until=lambda: True, timeout=3.0):
@@ -127,7 +129,7 @@ CALLER = (
 
 
 def tagged(buffer, name):
-    """(buffer line, text) of every stretch carrying a tag."""
+    """(buffer line, text) of every stretch carrying a tag, line by line."""
     tag = buffer.get_tag_table().lookup(name)
     found = []
     position = buffer.get_start_iter()
@@ -138,7 +140,8 @@ def tagged(buffer, name):
             continue
         start = position.copy()
         position.forward_to_tag_toggle(tag)
-        found.append((start.get_line(), buffer.get_text(start, position, False)))
+        lines = buffer.get_text(start, position, False).split("\n")
+        found += [(start.get_line() + offset, line) for offset, line in enumerate(lines) if line]
 
 
 @unittest.skipUnless(HAVE_DISPLAY, "needs a display; run under xvfb-run")
@@ -214,7 +217,10 @@ class FlaggedMerge(unittest.TestCase):
 
         self.rows[3].activate()
         settle()
-        self.assertEqual(tagged(self.buffer, "focus"), [(line, '"total"')])
+        self.assertEqual(tagged(self.buffer, "focus"), [(line, "total")])
+        start, _ = self.window._flag_range(self.rows[3].flag)
+        before = text[: start.get_line_offset() - self.window._rows["receipt.py"][1]]
+        self.assertTrue(before.endswith('getattr(pricing, "'), before)
 
     def test_clearing_every_entry_brings_accept_back(self):
         self.rows[2].activate()
@@ -245,7 +251,8 @@ class FlaggedMerge(unittest.TestCase):
         self.assertEqual(self.window.flag_list.get_children(), [])
         self.assertFalse(self.window.flag_panel.get_visible())
         self.assertEqual(tagged(self.buffer, "check"), [])
-        self.assertIn("4 flagged places kept as written", self.window.status.get_text())
+        self.assertIn("4 kept as written.", self.window.status.get_text())
+        self.assertNotIn("renamed", self.window.status.get_text())
         self.assertTrue(self.window.accept_button.get_sensitive())
 
         self.window.accept_button.clicked()
@@ -253,6 +260,119 @@ class FlaggedMerge(unittest.TestCase):
         written = (self.out / "receipt.py").read_text()
         self.assertEqual(written, CALLER.replace("pricing.total(prices)", "pricing.subtotal(prices)"))
         self.assertFalse(self.window.accept_button.get_sensitive())
+
+    def test_renaming_one_occurrence_leaves_the_rest_of_its_line(self):
+        name_row, string_row = self.rows[2], self.rows[3]
+        line, _ = self.merged_line(name_row.flag)
+        string_row.rename.clicked()
+        settle()
+        self.assertEqual(
+            self.merged_line(name_row.flag)[1],
+            '    return pricing.subtotal(prices) + total(prices) + getattr(pricing, "subtotal")(prices)',
+        )
+        self.assertEqual(len(self.window.flag_list.get_children()), 3)
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.assertIn("3 flagged places to check before you can accept (1 renamed so far)", self.window.status.get_text())
+        # The other occurrence on the line is still waiting, so the line is still marked.
+        self.assertIn(line, [found for found, _ in tagged(self.buffer, "check")])
+
+        name_row.activate()
+        settle()
+        self.assertEqual(tagged(self.buffer, "focus"), [(line, "total")])
+        name_row.rename.clicked()
+        settle()
+        self.assertEqual(
+            self.merged_line(name_row.flag)[1],
+            '    return pricing.subtotal(prices) + subtotal(prices) + getattr(pricing, "subtotal")(prices)',
+        )
+        self.assertEqual(tagged(self.buffer, "focus"), [])
+        self.assertNotIn(line, [found for found, _ in tagged(self.buffer, "check")])
+
+    def test_a_rename_earlier_on_the_line_moves_the_later_highlight(self):
+        name_row, string_row = self.rows[2], self.rows[3]
+        name_row.rename.clicked()
+        string_row.activate()
+        settle()
+        line, text = self.merged_line(string_row.flag)
+        self.assertEqual(text, '    return pricing.subtotal(prices) + subtotal(prices) + getattr(pricing, "total")(prices)')
+        self.assertEqual(tagged(self.buffer, "focus"), [(line, "total")])
+        start, _ = self.window._flag_range(string_row.flag)
+        before = text[: start.get_line_offset() - self.window._rows["receipt.py"][1]]
+        self.assertTrue(before.endswith('getattr(pricing, "'), before)
+
+
+@unittest.skipUnless(HAVE_DISPLAY, "needs a display; run under xvfb-run")
+class RenameFlagInWindow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name, "accepted")
+        pricing = load_sources(parse_args([]))[0]
+        sources = [pricing, Source("receipt.py", GETATTR_RECEIPT, GETATTR_RECEIPT, GETATTR_RECEIPT)]
+        self.window = Workbench(merge(sources), self.out)
+        self.addCleanup(self.window.destroy)
+        self.window.show_all()
+        settle()
+        self.buffer = self.window.views["merged"].get_buffer()
+        self.rows = {row.flag.line: row for row in self.window.flag_list.get_children()}
+
+    def pane(self):
+        return code_between(self.buffer, self.buffer.get_start_iter(), self.buffer.get_end_iter()).splitlines()
+
+    def test_rename_the_lookup_keep_the_rest_accept_and_run(self):
+        self.assertEqual(sorted(self.rows), [5, 6, 11])
+        self.assertEqual(self.rows[11].text.get_text().split(": ", 1)[1], '"total" is looked up on pricing by name')
+        self.assertIn('    return getattr(pricing, "total")(prices)', self.pane())
+        self.assertFalse(self.window.accept_button.get_sensitive())
+
+        self.rows[11].rename.clicked()
+        settle()
+        self.assertIn('    return getattr(pricing, "subtotal")(prices)', self.pane())
+        self.assertNotIn('    return getattr(pricing, "total")(prices)', self.pane())
+        self.assertFalse(self.window.accept_button.get_sensitive())
+
+        self.rows[5].keep.clicked()
+        self.assertFalse(self.window.accept_button.get_sensitive())
+        self.rows[6].keep.clicked()
+        settle()
+        self.assertEqual(self.window.flag_list.get_children(), [])
+        self.assertTrue(self.window.status.get_text().startswith("1 renamed, 2 kept as written."))
+        self.assertTrue(self.window.accept_button.get_sensitive())
+
+        self.window.accept_button.clicked()
+        settle()
+        written = (self.out / "receipt.py").read_text()
+        self.assertEqual(
+            written, GETATTR_RECEIPT.replace('getattr(pricing, "total")', 'getattr(pricing, "subtotal")')
+        )
+        self.assertEqual(written.splitlines(), self.pane()[-len(written.splitlines()) :])
+        self.assertIn("Accepted with 1 renamed, 2 kept as written.", self.window.status.get_text())
+        self.assertEqual(run_receipt(self.out), (0, "3.51", ""))
+
+    def test_a_renamed_line_looks_carried_and_a_kept_line_does_not(self):
+        first = self.window._rows["receipt.py"][0]
+        lines = {line: first + line - 1 for line in self.rows}
+        self.assertEqual(tagged(self.buffer, "carried"), [])
+        self.assertEqual([found for found, _ in tagged(self.buffer, "check")], sorted(lines.values()))
+        self.assertIn("receipt.py  unchanged", self.pane())
+
+        self.rows[11].rename.clicked()
+        self.rows[5].keep.clicked()
+        settle()
+        carried = tagged(self.buffer, "carried")
+        self.assertEqual([found for found, _ in carried], [lines[11]])
+        self.assertTrue(carried[0][1].endswith('    return getattr(pricing, "subtotal")(prices)'))
+        self.assertEqual([found for found, _ in tagged(self.buffer, "check")], [lines[6]])
+        self.assertIn("receipt.py  1 carried rename", self.pane())
+
+    def test_rename_is_off_for_an_occurrence_that_is_not_spelled_out(self):
+        caller = 'import pricing\nf = getattr(pricing, "to" "tal")\n'
+        pricing = load_sources(parse_args([]))[0]
+        window = Workbench(merge([pricing, Source("receipt.py", caller, caller, caller)]), self.out)
+        self.addCleanup(window.destroy)
+        row = window.flag_list.get_children()[0]
+        self.assertFalse(row.rename.get_sensitive())
+        self.assertTrue(row.keep.get_sensitive())
 
 
 if __name__ == "__main__":

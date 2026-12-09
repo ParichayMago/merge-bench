@@ -1,3 +1,4 @@
+import contextlib
 import io
 import subprocess
 import sys
@@ -6,9 +7,12 @@ import textwrap
 import tokenize
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from workbench.__main__ import load_sources, parse_args
-from workbench.merge import MergeError, Rename, Source, accept, carry_rename, merge
+from git_stub import HAVE_GIT, merge_file, real_run, setUpModule, tearDownModule  # noqa: F401
+
+from workbench.__main__ import FIXTURES, load_sources, main, parse_args
+from workbench.merge import MergeError, Rename, Source, accept, carry_rename, merge, resolved
 
 RENAME = Rename("pricing.py", "total", "subtotal", "left")
 
@@ -286,6 +290,109 @@ class CarryRename(unittest.TestCase):
         )
 
 
+GETATTR_RECEIPT = textwrap.dedent(
+    """\
+    from decimal import Decimal
+
+    import pricing
+
+    LEDGER_KEY = "pricing.total"
+    HAD_OLD_NAME = hasattr(pricing, "total")
+
+
+    def receipt():
+        prices = [Decimal("1.005"), Decimal("2.10"), Decimal("0.40")]
+        return getattr(pricing, "total")(prices)
+
+
+    if __name__ == "__main__":
+        print(receipt())
+    """
+)
+
+
+class RenameOneFlag(unittest.TestCase):
+    """A flagged occurrence can be renamed by hand, on its own."""
+
+    def setUp(self):
+        pricing = load_sources(parse_args([]))[0]
+        self.result = merge([pricing, Source("receipt.py", GETATTR_RECEIPT, GETATTR_RECEIPT, GETATTR_RECEIPT)])
+        self.flags = {flag.line: flag for flag in self.result.flags}
+
+    def test_the_string_lookup_is_flagged_not_rewritten(self):
+        self.assertEqual(self.result.files[1].merged, GETATTR_RECEIPT)
+        self.assertEqual(sorted(self.flags), [5, 6, 11])
+        self.assertEqual(len(self.result.flags), 3)
+        self.assertEqual(self.flags[11].reason, '"total" is looked up on pricing by name')
+        self.assertTrue(all(flag.renameable for flag in self.result.flags))
+
+    def test_keeping_the_lookup_as_written_breaks_the_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accept(self.result, tmp, kept=self.result.flags)
+            self.assertEqual(Path(tmp, "receipt.py").read_text(), GETATTR_RECEIPT)
+            code, _, stderr = run_receipt(tmp)
+            self.assertNotEqual(code, 0)
+            self.assertIn("AttributeError", stderr)
+
+    def test_renaming_the_lookup_and_keeping_the_rest_prints_the_rounded_sum(self):
+        lookup = self.flags[11]
+        rest = [self.flags[5], self.flags[6]]
+        with tempfile.TemporaryDirectory() as tmp:
+            accept(self.result, tmp, kept=rest, renamed=[lookup])
+            written = Path(tmp, "receipt.py").read_text()
+            changed = [
+                (old, new) for old, new in zip(GETATTR_RECEIPT.splitlines(), written.splitlines()) if old != new
+            ]
+            self.assertEqual(
+                changed,
+                [
+                    (
+                        '    return getattr(pricing, "total")(prices)',
+                        '    return getattr(pricing, "subtotal")(prices)',
+                    )
+                ],
+            )
+            self.assertEqual(run_receipt(tmp), (0, "3.51", ""))
+
+    def test_each_flag_is_renamed_without_touching_the_rest_of_its_line(self):
+        line = 'x = total(a) + getattr(pricing, "total")(a) + total(b)  # total'
+        caller = f"from pricing import total\nimport pricing\ntotal = cached(total)\n{line}\n"
+        pricing = load_sources(parse_args([]))[0]
+        result = merge([pricing, Source("receipt.py", caller, caller, caller)])
+        on_line = [flag for flag in result.flags if flag.line == 4]
+        self.assertEqual(len(on_line), 3)
+        expected = [
+            'x = subtotal(a) + getattr(pricing, "total")(a) + total(b)  # total',
+            'x = total(a) + getattr(pricing, "subtotal")(a) + total(b)  # total',
+            'x = total(a) + getattr(pricing, "total")(a) + subtotal(b)  # total',
+        ]
+        for flag, wanted in zip(on_line, expected):
+            text = resolved(result, [flag])["receipt.py"]
+            self.assertEqual(text.splitlines()[3], wanted)
+            self.assertEqual(text.splitlines()[:3], caller.splitlines()[:3])
+        self.assertEqual(
+            resolved(result, on_line)["receipt.py"].splitlines()[3],
+            'x = subtotal(a) + getattr(pricing, "subtotal")(a) + subtotal(b)  # total',
+        )
+        self.assertEqual(resolved(result)["receipt.py"], caller)
+
+    def test_every_flag_needs_exactly_one_decision(self):
+        lookup, rest = self.flags[11], [self.flags[5], self.flags[6]]
+        with tempfile.TemporaryDirectory() as tmp:
+            for kept, renamed in (([], [lookup]), (rest, []), (self.result.flags, [lookup])):
+                with self.assertRaises(MergeError):
+                    accept(self.result, tmp, kept=kept, renamed=renamed)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_an_occurrence_that_is_not_spelled_out_cannot_be_renamed(self):
+        caller = 'import pricing\nf = getattr(pricing, "to" "tal")\n'
+        pricing = load_sources(parse_args([]))[0]
+        result = merge([pricing, Source("receipt.py", caller, caller, caller)])
+        self.assertEqual([flag.renameable for flag in result.flags], [False])
+        with self.assertRaises(MergeError):
+            resolved(result, result.flags)
+
+
 class Flags(unittest.TestCase):
     """Occurrences that might be the function are reported and left exactly as written."""
 
@@ -365,8 +472,25 @@ class Flags(unittest.TestCase):
             lines[3],
             'x = pricing.subtotal("\u20ac") + total(a) + getattr(pricing, "total")(a) + pricing.subtotal(a)',
         )
-        marked = [(line, start, lines[line - 1][start:end]) for line, start, end, _ in carry.flags]
-        self.assertEqual(marked, [(1, 20, "total"), (3, 15, "total"), (4, 28, "total"), (4, 56, '"total"')])
+        marked = [(line, start, lines[line - 1][start:end], alone) for line, start, end, _, alone in carry.flags]
+        self.assertEqual(
+            marked,
+            [(1, 20, "total", True), (3, 15, "total", True), (4, 28, "total", True), (4, 57, "total", True)],
+        )
+
+    def test_a_string_is_narrowed_to_the_name_inside_it(self):
+        text = (
+            "import pricing\n"
+            'patch = mock.patch("pricing.total")\n'
+            "f = getattr(pricing, 'total')\n"
+            'g = getattr(pricing, "to" "tal")\n'
+            'h = getattr(pricing, """total\n""".strip())\n'
+        )
+        carry = carry_rename(RENAME, "caller.py", text)
+        self.assertEqual(carry.text, text)
+        lines = text.splitlines()
+        marked = [(line, lines[line - 1][start:end], alone) for line, start, end, _, alone in carry.flags]
+        self.assertEqual(marked, [(2, "total", True), (3, "total", True), (4, '"to" "tal"', False)])
 
     def test_accept_waits_for_every_flag_to_be_reviewed(self):
         base = "def total(prices):\n    return sum(prices)\n"
@@ -415,6 +539,45 @@ class Refusals(unittest.TestCase):
             with self.assertRaises(MergeError):
                 accept(result, Path(tmp, "out"))
             self.assertFalse(Path(tmp, "escape.py").exists())
+
+
+class WithoutGit(unittest.TestCase):
+    def test_stand_in_merges_the_two_edits_of_the_example(self):
+        base, left, right = (Path(FIXTURES, f"{side}.py").read_bytes() for side in ("base", "left", "right"))
+        merged, conflicts = merge_file(left, base, right)
+        self.assertEqual(conflicts, 0)
+        self.assertEqual(
+            merged.decode().splitlines()[3:],
+            [
+                "def subtotal(prices):",
+                '    value = sum(prices, Decimal("0"))',
+                '    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)',
+            ],
+        )
+
+    def test_stand_in_reports_edits_to_the_same_line_as_a_conflict(self):
+        merged, conflicts = merge_file(b"a\nLEFT\nc\n", b"a\nb\nc\n", b"a\nRIGHT\nc\n")
+        self.assertEqual(conflicts, 1)
+        self.assertEqual(merged, b"a\n<<<<<<< left\nLEFT\n=======\nRIGHT\n>>>>>>> right\nc\n")
+
+    def test_missing_git_is_reported_plainly(self):
+        sources = load_sources(parse_args([]))
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError(2, "No such file or directory", "git")):
+            with self.assertRaisesRegex(MergeError, "git was not found on PATH"):
+                merge(sources)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(main([]), 1)
+        self.assertIn("workbench: git was not found on PATH", errors.getvalue())
+
+    @unittest.skipUnless(HAVE_GIT, "needs git, to compare it with the stand-in")
+    def test_git_itself_merges_the_example_the_same_way(self):
+        base, left, right = (Path(FIXTURES, f"{side}.py").read_bytes() for side in ("base", "left", "right"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("left", left), ("base", base), ("right", right)):
+                Path(tmp, name).write_bytes(text)
+            proc = real_run(["git", "merge-file", "-p", "left", "base", "right"], cwd=tmp, capture_output=True)
+        self.assertEqual((proc.stdout, proc.returncode), merge_file(left, base, right))
 
 
 if __name__ == "__main__":

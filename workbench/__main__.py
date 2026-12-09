@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
-from .merge import MergeError, Source, merge, read_text
+from .merge import MergeError, Source, merge, read_text, shown_path
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
@@ -35,18 +34,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _shown(path: str | Path) -> str:
-    relative = os.path.relpath(path)
-    return str(Path(path).resolve()) if relative.startswith("..") else relative
-
-
 def load_sources(args: argparse.Namespace) -> list[Source]:
     versions = {side: read_text(getattr(args, side)) for side in ("base", "left", "right")}
-    paths = {side: _shown(getattr(args, side)) for side in ("left", "right")}
+    paths = {side: shown_path(getattr(args, side)) for side in ("left", "right")}
     sources = [Source(args.name, paths=paths, **versions)]
     for caller in args.caller:
         text = read_text(caller)
-        shown = _shown(caller)
+        shown = shown_path(caller)
         sources.append(Source(Path(caller).name, text, text, text, {"left": shown, "right": shown}))
     names = [source.name for source in sources]
     if len(set(names)) != len(names):

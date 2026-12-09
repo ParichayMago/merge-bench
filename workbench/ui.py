@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import gi
@@ -11,7 +10,8 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .merge import Flag, Merge, MergeError, accept  # noqa: E402
+from .merge import Flag, Merge, MergeError, accept, shown_path  # noqa: E402
+from .rename import source_lines  # noqa: E402
 
 MARGIN = 10
 FOCUS = "focus"
@@ -62,11 +62,14 @@ class Workbench(Gtk.Window):
         self.out_dir = Path(out_dir)
         self.views: dict[str, Gtk.TextView] = {}
         self.scrollers: dict[str, Gtk.ScrolledWindow] = {}
-        self.pending = list(result.flags)  # flags nobody has cleared yet
-        self.reviewed: list[Flag] = []  # flags read and kept as written
+        self.pending = list(result.flags)  # flags nobody has decided yet
+        self.kept: list[Flag] = []  # flags read and left as written
+        self.renamed: list[Flag] = []  # flags rewritten to the new name by hand
         self.focused: Flag | None = None
         self.accepted = False
         self._rows: dict[str, tuple[int, int]] = {}  # file -> (buffer line of its line 1, width of the number)
+        # What tints each line of the merged pane; renaming a flag by hand adds to it.
+        self._kinds = {merged.name: dict(merged.marks["merged"]) for merged in result.files}
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)
@@ -154,7 +157,7 @@ class Workbench(Gtk.Window):
             buffer.insert_with_tags_by_name(end(), self._note(merged, side) + "\n", "file", "note")
             text = merged.merged if side == "merged" else getattr(src, side)
             marks = merged.marks[side]
-            lines = text.splitlines()
+            lines = source_lines(text)
             digits = len(str(len(lines)))
             flagged = set()
             if side == "merged":
@@ -185,7 +188,7 @@ class Workbench(Gtk.Window):
         if side == "merged":
             if merged.conflicts:
                 return f"  {merged.conflicts} conflict(s)"
-            kinds = list(merged.marks[side].values())
+            kinds = list(self._kinds[src.name].values())
             counts = [f"{kinds.count(kind)} {text}" for kind, (_, text) in KINDS.items() if kind in kinds]
             return "  " + " · ".join(counts) if counts else "  unchanged"
         parts = []
@@ -196,11 +199,11 @@ class Workbench(Gtk.Window):
         return "  " + " · ".join(parts) if parts else ""
 
     def _flags(self) -> Gtk.Widget:
-        """The occurrences the rename left alone, each to be looked at and cleared."""
+        """The occurrences the rename left alone, each to be looked at and decided."""
         heading = Gtk.Label(xalign=0)
         heading.set_markup(
-            "<b>Left as written</b>  These might not be the renamed function. "
-            "Click one to see it in the merged result, then clear it to keep that line as it is."
+            "<b>Left as written</b>  These might be the renamed function. Click one to see it in the "
+            "merged result, then choose Rename if it is, or Keep as written if it is not."
         )
         heading.set_ellipsize(Pango.EllipsizeMode.END)
         heading.set_margin_start(10)
@@ -237,62 +240,117 @@ class Workbench(Gtk.Window):
         row = Gtk.ListBoxRow()
         row.flag = flag
         row.text = text
+        row.rename = Gtk.Button(label="Rename")
+        if flag.renameable:
+            row.rename.set_tooltip_text(f"Rewrite this one occurrence as {flag.rename.new}")
+        else:
+            row.rename.set_sensitive(False)
+            row.rename.set_tooltip_text(f"{flag.rename.old} is not spelled out here, so it cannot be rewritten for you")
+        row.rename.connect("clicked", lambda _button: self.rename_flag(row))
         row.keep = Gtk.Button(label="Keep as written")
-        row.keep.set_tooltip_text("You have read this line and it stays as it is")
+        row.keep.set_tooltip_text("You have read this occurrence and it stays as it is")
         row.keep.connect("clicked", lambda _button: self.keep_flag(row))
 
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         box.set_margin_start(10)
         box.set_margin_end(8)
         box.set_margin_top(2)
         box.set_margin_bottom(2)
         box.pack_start(text, True, True, 0)
         box.pack_end(row.keep, False, False, 0)
+        box.pack_end(row.rename, False, False, 0)
         row.add(box)
         return row
 
     def _flag_range(self, flag: Flag) -> tuple[Gtk.TextIter, Gtk.TextIter]:
+        """Where a flagged occurrence is in the merged pane now."""
         buffer = self.views["merged"].get_buffer()
         first, gutter = self._rows[flag.name]
         line = first + flag.line - 1
-        return (
-            buffer.get_iter_at_line_offset(line, gutter + flag.start),
-            buffer.get_iter_at_line_offset(line, gutter + flag.end),
-        )
+        # Occurrences renamed earlier on the line have pushed this one along.
+        start = gutter + flag.start
+        for other in self.renamed:
+            if (other.name, other.line) == (flag.name, flag.line) and other.start < flag.start:
+                start += len(other.rename.new) - len(other.rename.old)
+        length = len(flag.rename.new) if flag in self.renamed else flag.end - flag.start
+        return buffer.get_iter_at_line_offset(line, start), buffer.get_iter_at_line_offset(line, start + length)
+
+    def _line_range(self, name: str, line: int) -> tuple[Gtk.TextIter, Gtk.TextIter]:
+        buffer = self.views["merged"].get_buffer()
+        start = buffer.get_iter_at_line(self._rows[name][0] + line - 1)
+        end = start.copy()
+        end.forward_line()
+        return start, end
 
     def _clear_focus(self) -> None:
         buffer = self.views["merged"].get_buffer()
         buffer.remove_tag_by_name(FOCUS, buffer.get_start_iter(), buffer.get_end_iter())
         self.focused = None
 
-    def show_flag(self, flag: Flag) -> None:
-        """Scroll the merged pane to a flagged occurrence and highlight it."""
+    def _scroll_to(self, position: Gtk.TextIter) -> None:
         view = self.views["merged"]
         buffer = view.get_buffer()
-        self._clear_focus()
-        start, end = self._flag_range(flag)
-        buffer.apply_tag_by_name(FOCUS, start, end)
         mark = buffer.get_mark(FOCUS)
         if mark is None:
-            mark = buffer.create_mark(FOCUS, start, True)
+            mark = buffer.create_mark(FOCUS, position, True)
         else:
-            buffer.move_mark(mark, start)
+            buffer.move_mark(mark, position)
         view.scroll_to_mark(mark, 0.0, True, 0.0, 0.4)
+
+    def show_flag(self, flag: Flag) -> None:
+        """Scroll the merged pane to a flagged occurrence and highlight it."""
+        self._clear_focus()
+        start, end = self._flag_range(flag)
+        self.views["merged"].get_buffer().apply_tag_by_name(FOCUS, start, end)
+        self._scroll_to(start)
         self.focused = flag
 
     def keep_flag(self, row: Gtk.ListBoxRow) -> None:
         """Record that a flagged occurrence was read and stays as written."""
+        self.kept.append(row.flag)
+        self._decided(row)
+
+    def rename_flag(self, row: Gtk.ListBoxRow) -> None:
+        """Rewrite one flagged occurrence to the new name, and nothing else on its line."""
+        flag = row.flag
+        buffer = self.views["merged"].get_buffer()
+        if self.focused == flag:
+            self._clear_focus()
+        start, end = self._flag_range(flag)
+        tags = start.get_tags()
+        buffer.delete(start, end)
+        buffer.insert_with_tags(start, flag.rename.new, *tags)
+        self.renamed.append(flag)
+
+        # The line now reads like any other the rename was carried into.
+        index = flag.line - 1
+        start, end = self._line_range(flag.name, flag.line)
+        if self._kinds[flag.name].get(index) not in (None, "carried"):
+            buffer.remove_tag_by_name(self._kinds[flag.name][index], start, end)
+        buffer.apply_tag_by_name("carried", start, end)
+        self._kinds[flag.name][index] = "carried"
+        self._renote(flag.name)
+        self._scroll_to(self._flag_range(flag)[0])
+        self._decided(row)
+
+    def _renote(self, name: str) -> None:
+        """Bring the counts beside a file's name in the merged pane up to date."""
+        buffer = self.views["merged"].get_buffer()
+        merged = next(merged for merged in self.result.files if merged.name == name)
+        start = buffer.get_iter_at_line_offset(self._rows[name][0] - 1, len(name))
+        end = start.copy()
+        if not end.ends_line():
+            end.forward_to_line_end()
+        buffer.delete(start, end)
+        buffer.insert_with_tags_by_name(start, self._note(merged, "merged"), "file", "note")
+
+    def _decided(self, row: Gtk.ListBoxRow) -> None:
         flag = row.flag
         self.pending.remove(flag)
-        self.reviewed.append(flag)
         if self.focused == flag:
             self._clear_focus()
         if not any((other.name, other.line) == (flag.name, flag.line) for other in self.pending):
-            buffer = self.views["merged"].get_buffer()
-            start = buffer.get_iter_at_line(self._rows[flag.name][0] + flag.line - 1)
-            end = start.copy()
-            end.forward_line()
-            buffer.remove_tag_by_name("check", start, end)
+            self.views["merged"].get_buffer().remove_tag_by_name("check", *self._line_range(flag.name, flag.line))
         self.flag_list.remove(row)
         if not self.pending:
             self.flag_panel.set_no_show_all(True)
@@ -309,7 +367,7 @@ class Workbench(Gtk.Window):
 
         used = {kind for merged in self.result.files for marks in merged.marks.values() for kind in marks.values()}
         if self.result.flags:
-            used.add("check")
+            used.update(("check", "carried"))
         for kind, (colour, text) in KINDS.items():
             if kind in used:
                 legend = Gtk.Label()
@@ -323,23 +381,32 @@ class Workbench(Gtk.Window):
         bar.pack_end(self.accept_button, False, False, 0)
         return bar
 
+    def _decisions(self) -> str:
+        counts = []
+        if self.renamed:
+            counts.append(f"{len(self.renamed)} renamed")
+        if self.kept:
+            counts.append(f"{len(self.kept)} kept as written")
+        return ", ".join(counts)
+
     def _summary(self) -> str:
         result = self.result
         if not result.clean:
             return f"{result.conflicts} conflict(s) to resolve before this merge can be accepted."
+        decisions = self._decisions()
         parts = []
         if self.pending:
             count = len(self.pending)
-            parts.append(f"{count} flagged place{'s' if count != 1 else ''} to check before you can accept.")
+            so_far = f" ({decisions} so far)" if decisions else ""
+            parts.append(f"{count} flagged place{'s' if count != 1 else ''} to check before you can accept{so_far}.")
+        elif decisions:
+            parts.append(f"{decisions}.")
         parts.append("Both sides merge cleanly.")
         for rename in result.renames:
             carried = [c for c in result.carried if c.rename == rename]
             if carried:
                 where = _join([f"{c.name} ({c.places} place{'s' if c.places != 1 else ''})" for c in carried])
                 parts.append(f"Rename {rename.old} → {rename.new} carried into {where}.")
-        if self.reviewed and not self.pending:
-            count = len(self.reviewed)
-            parts.append(f"{count} flagged place{'s' if count != 1 else ''} kept as written.")
         return " ".join(parts)
 
     def _set_status(self, text: str) -> None:
@@ -353,14 +420,16 @@ class Workbench(Gtk.Window):
 
     def _on_accept(self, _button: Gtk.Button) -> None:
         try:
-            written = accept(self.result, self.out_dir, self.reviewed)
+            written = accept(self.result, self.out_dir, kept=self.kept, renamed=self.renamed)
         except (MergeError, OSError) as error:
             self._set_status(f"Could not accept the merge: {error}")
             return
         self.accepted = True
         self.accept_button.set_sensitive(False)
         self.accept_button.set_label("Accepted")
-        self._set_status("Accepted. Wrote " + _join([os.path.relpath(path) for path in written]) + ".")
+        decisions = self._decisions()
+        how = f"Accepted with {decisions}." if decisions else "Accepted."
+        self._set_status(f"{how} Wrote " + _join([shown_path(path) for path in written]) + ".")
 
     def _on_copy(self, view: Gtk.TextView) -> None:
         buffer = view.get_buffer()
